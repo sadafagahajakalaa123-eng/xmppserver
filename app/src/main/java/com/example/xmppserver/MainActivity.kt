@@ -1,10 +1,14 @@
 package com.example.xmppserver
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.text.InputType
@@ -18,8 +22,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.example.xmppserver.audio.AudioMessageEntity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -32,13 +38,15 @@ class MainActivity : AppCompatActivity() {
     private var brokerService: XMPPBrokerService? = null
     private var isBound = false
     private var collectorsJob: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
 
     private lateinit var statusText: TextView
-    private lateinit var messagesText: TextView
-    private lateinit var targetJidInput: EditText
-    private lateinit var bodyInput: EditText
     private lateinit var serverToggleButton: Button
     private lateinit var manageAccountsButton: Button
+    private lateinit var audioListContainer: LinearLayout
+    private lateinit var decryptedText: TextView
+    private lateinit var targetJidInput: EditText
+    private lateinit var bodyInput: EditText
     private lateinit var sendButton: Button
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -71,12 +79,14 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Service disconnected"
             serverToggleButton.text = "Start Server"
             sendButton.isEnabled = false
+            clearAudioList()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
+        ensureMediaReadPermission()
 
         serverToggleButton.setOnClickListener {
             val service = brokerService
@@ -136,6 +146,7 @@ class MainActivity : AppCompatActivity() {
             isBound = false
         }
         brokerService = null
+        releaseMediaPlayer()
     }
 
     private fun startAndBindService() {
@@ -155,11 +166,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             launch {
-                service.messages.collectLatest { messages ->
-                    renderMessages(messages)
-                }
-            }
-            launch {
                 service.isServerRunning.collectLatest {
                     sendButton.isEnabled = service.isServerRunning.value
                     updateCombinedToggleButton(service)
@@ -170,30 +176,138 @@ class MainActivity : AppCompatActivity() {
                     updateCombinedToggleButton(service)
                 }
             }
+            launch {
+                service.audioMessages.collectLatest { audioMessages ->
+                    renderAudioList(audioMessages)
+                }
+            }
         }
     }
 
-    private fun renderMessages(messages: List<XMPPBrokerService.InterceptedMessage>) {
+    private fun renderAudioList(messages: List<AudioMessageEntity>) {
+        audioListContainer.removeAllViews()
         if (messages.isEmpty()) {
-            messagesText.text = "No intercepted client messages yet."
+            val empty = TextView(this).apply {
+                text = "No audio messages yet."
+                setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+            }
+            audioListContainer.addView(empty, fullWidthWrap())
             return
         }
 
-        val text = buildString {
-            for (msg in messages) {
-                append('[')
-                append(clock.format(Date(msg.timestampMillis)))
-                append("] from=")
-                append(if (msg.from.isBlank()) "?" else msg.from)
-                append(" to=")
-                append(if (msg.to.isBlank()) "?" else msg.to)
-                append('\n')
-                append(msg.body)
-                append("\n\n")
-            }
-        }.trim()
+        messages.take(100).forEach { item ->
+            audioListContainer.addView(buildAudioRow(item), fullWidthWrap(topMarginDp = 8))
+        }
+    }
 
-        messagesText.text = text
+    private fun buildAudioRow(item: AudioMessageEntity): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+            setBackgroundColor(0x11FFFFFF)
+        }
+
+        val info = TextView(this).apply {
+            text = buildString {
+                append('[')
+                append(clock.format(Date(item.timestamp)))
+                append("] ")
+                append(item.direction)
+                append('\n')
+                append(item.sender)
+                append(" -> ")
+                append(item.receiver)
+                append('\n')
+                append("Duration: ")
+                append(item.audioDurationMs)
+                append(" ms")
+                append('\n')
+                append("Codec: ")
+                append(item.codec)
+            }
+        }
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8.dp(), 0, 0)
+        }
+
+        val playButton = Button(this).apply {
+            text = "Play"
+            setOnClickListener { playAudio(item.audioPath) }
+        }
+
+        val decryptButton = Button(this).apply {
+            text = "Decrypt"
+            setOnClickListener { decryptAudio(item.id) }
+        }
+
+        buttons.addView(
+            playButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8.dp()
+            }
+        )
+        buttons.addView(
+            decryptButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        card.addView(info, fullWidthWrap())
+        card.addView(buttons, fullWidthWrap())
+        return card
+    }
+
+    private fun playAudio(audioPath: String) {
+        try {
+            releaseMediaPlayer()
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(audioPath)
+                setOnCompletionListener { releaseMediaPlayer() }
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            toast("Play failed: ${e.message ?: "unknown error"}")
+            releaseMediaPlayer()
+        }
+    }
+
+    private fun decryptAudio(messageId: String) {
+        val service = brokerService
+        if (!isBound || service == null) {
+            toast("Service not connected yet")
+            return
+        }
+        lifecycleScope.launch {
+            val text = service.decryptAudioMessage(messageId)
+            decryptedText.text = if (text.isNullOrEmpty()) {
+                "Decrypted Text: not found or failed"
+            } else {
+                "Decrypted Text: $text"
+            }
+        }
+    }
+
+    private fun releaseMediaPlayer() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
+    }
+
+    private fun clearAudioList() {
+        audioListContainer.removeAllViews()
+        val empty = TextView(this).apply {
+            text = "No audio messages yet."
+            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+        }
+        audioListContainer.addView(empty, fullWidthWrap())
     }
 
     private fun buildUi(): LinearLayout {
@@ -214,19 +328,19 @@ class MainActivity : AppCompatActivity() {
             text = "Manage Accounts"
         }
 
-        val interceptedTitle = TextView(this).apply {
-            text = "Intercepted messages from client:"
+        val audioTitle = TextView(this).apply {
+            text = "Audio Messages"
             setPadding(0, 12.dp(), 0, 8.dp())
         }
 
-        messagesText = TextView(this).apply {
-            text = "No intercepted client messages yet."
-            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+        audioListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
+        clearAudioList()
 
-        val messageScroll = ScrollView(this).apply {
+        val audioScroll = ScrollView(this).apply {
             addView(
-                messagesText,
+                audioListContainer,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -251,12 +365,17 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
         }
 
+        decryptedText = TextView(this).apply {
+            text = "Decrypted Text:"
+            setPadding(0, 10.dp(), 0, 0)
+        }
+
         root.addView(statusText, fullWidthWrap())
         root.addView(serverToggleButton, fullWidthWrap(topMarginDp = 8))
         root.addView(manageAccountsButton, fullWidthWrap(topMarginDp = 8))
-        root.addView(interceptedTitle, fullWidthWrap())
+        root.addView(audioTitle, fullWidthWrap(topMarginDp = 8))
         root.addView(
-            messageScroll,
+            audioScroll,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -266,6 +385,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(targetJidInput, fullWidthWrap(topMarginDp = 12))
         root.addView(bodyInput, fullWidthWrap(topMarginDp = 8))
         root.addView(sendButton, fullWidthWrap(topMarginDp = 12))
+        root.addView(decryptedText, fullWidthWrap(topMarginDp = 8))
 
         return root
     }
@@ -301,6 +421,17 @@ class MainActivity : AppCompatActivity() {
     private fun updateCombinedToggleButton(service: XMPPBrokerService) {
         val running = service.isServerRunning.value || service.isVpnRunning.value
         serverToggleButton.text = if (running) "Stop Server" else "Start Server"
+    }
+
+    private fun ensureMediaReadPermission() {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(permission), 7001)
+        }
     }
 
     private fun toast(message: String) {

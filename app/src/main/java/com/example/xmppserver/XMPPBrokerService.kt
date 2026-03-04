@@ -14,12 +14,15 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Xml
 import androidx.core.app.NotificationCompat
+import com.example.xmppserver.audio.AudioMessageEntity
+import com.example.xmppserver.audio.AudioMessageModule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,6 +91,8 @@ class XMPPBrokerService : VpnService() {
         data class Response(val payload: String?) : ParsedStanza
         data class BindRequest(val id: String?, val resource: String?) : ParsedStanza
         data class Message(val from: String?, val to: String?, val body: String?) : ParsedStanza
+        data class AudioListRequest(val id: String?, val conversationId: String?) : ParsedStanza
+        data class AudioDecryptRequest(val id: String?, val messageId: String?) : ParsedStanza
         data object Unknown : ParsedStanza
     }
 
@@ -104,6 +109,8 @@ class XMPPBrokerService : VpnService() {
 
     companion object {
         private const val TAG = "XMPPBrokerService"
+        private const val AUDIO_NS = "urn:xmpp:audio:1"
+        private const val AUDIO_ENCRYPTION = "AES-256-GCM"
         private const val CHANNEL_ID = "xmpp_broker_channel"
         private const val NOTIFICATION_ID = 1001
         private const val PORT_STARTTLS = 5222
@@ -165,6 +172,7 @@ class XMPPBrokerService : VpnService() {
     @Volatile
     private var readerJob: Job? = null
     private lateinit var accountStore: AccountStore
+    private lateinit var audioMessageModule: AudioMessageModule
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -180,6 +188,8 @@ class XMPPBrokerService : VpnService() {
 
     private val _messages = MutableStateFlow<List<InterceptedMessage>>(emptyList())
     val messages: StateFlow<List<InterceptedMessage>> = _messages.asStateFlow()
+    private val _audioMessages = MutableStateFlow<List<AudioMessageEntity>>(emptyList())
+    val audioMessages: StateFlow<List<AudioMessageEntity>> = _audioMessages.asStateFlow()
 
     private val _status = MutableStateFlow("Server stopped")
     val status: StateFlow<String> = _status.asStateFlow()
@@ -191,7 +201,9 @@ class XMPPBrokerService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         accountStore = AccountStore(applicationContext)
+        audioMessageModule = AudioMessageModule(applicationContext, BuildConfig.AUDIO_AES_SECRET)
         ensureBootstrapAccount()
+        preloadRecentAudioMessages()
         setupSecurityProviders()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("Server stopped"))
@@ -229,6 +241,7 @@ class XMPPBrokerService : VpnService() {
     override fun onDestroy() {
         stopInternalVpn()
         stopServer()
+        audioMessageModule.shutdownNow()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -239,9 +252,26 @@ class XMPPBrokerService : VpnService() {
         if (from.isEmpty() || body.isEmpty()) return false
         if (handshakeState != HandshakeState.ESTABLISHED) return false
 
+        val storedAudio = try {
+            audioMessageModule.processMessage(
+                sender = from,
+                receiver = boundJid,
+                plainText = body,
+                direction = "incoming"
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to process outgoing injected message into audio module", e)
+            null
+        }
+
         val xml =
             "<message from='${escapeXmlAttribute(from)}' to='${escapeXmlAttribute(boundJid)}' type='chat'><body>${escapeXmlText(body)}</body></message>"
-        return sendRaw(xml)
+        val sent = sendRaw(xml)
+        if (sent && storedAudio != null) {
+            publishAudioMessage(storedAudio)
+            sendAudioMetadataEvent(storedAudio)
+        }
+        return sent
     }
 
     fun startBrokerServer() {
@@ -254,6 +284,27 @@ class XMPPBrokerService : VpnService() {
         serviceScope.launch {
             stopServer()
         }
+    }
+
+    fun observeAudioMessages(conversationId: String): Flow<List<AudioMessageEntity>> {
+        return audioMessageModule.observeConversation(conversationId)
+    }
+
+    suspend fun listAudioMessages(conversationId: String): List<AudioMessageEntity> {
+        val normalized = conversationId.trim()
+        return if (normalized.isEmpty()) {
+            audioMessageModule.listRecent(200)
+        } else {
+            audioMessageModule.listConversation(normalized, 200)
+        }
+    }
+
+    suspend fun decryptAudioMessage(messageId: String): String? {
+        return audioMessageModule.decryptText(messageId)
+    }
+
+    fun conversationIdFor(senderJid: String, receiverJid: String): String {
+        return audioMessageModule.conversationIdFor(senderJid, receiverJid)
     }
 
     fun startInternalVpn(): Boolean {
@@ -697,7 +748,20 @@ class XMPPBrokerService : VpnService() {
 
             HandshakeState.ESTABLISHED -> {
                 when (stanza) {
-                    is ParsedStanza.Message -> publishIncomingMessage(stanza)
+                    is ParsedStanza.Message -> {
+                        publishIncomingMessage(stanza)
+                        handleMessageAudioPipeline(stanza)
+                    }
+                    is ParsedStanza.AudioListRequest -> {
+                        if (!handleAudioListRequest(stanza)) {
+                            return ReaderAction.STOP_SESSION
+                        }
+                    }
+                    is ParsedStanza.AudioDecryptRequest -> {
+                        if (!handleAudioDecryptRequest(stanza)) {
+                            return ReaderAction.STOP_SESSION
+                        }
+                    }
                     is ParsedStanza.StreamClose -> {
                         closeClientSocket()
                         _status.value = "Client closed stream"
@@ -721,6 +785,8 @@ class XMPPBrokerService : VpnService() {
             is ParsedStanza.Response -> "response"
             is ParsedStanza.BindRequest -> "bind-request"
             is ParsedStanza.Message -> "message"
+            is ParsedStanza.AudioListRequest -> "audio-list-request"
+            is ParsedStanza.AudioDecryptRequest -> "audio-decrypt-request"
             is ParsedStanza.Unknown -> "unknown"
         }
     }
@@ -909,6 +975,117 @@ class XMPPBrokerService : VpnService() {
         }
     }
 
+    private fun handleMessageAudioPipeline(stanza: ParsedStanza.Message) {
+        val body = stanza.body?.trim().orEmpty()
+        if (body.isEmpty()) return
+
+        val sender = stanza.from?.trim().takeUnless { it.isNullOrEmpty() } ?: boundJid
+        val receiver = stanza.to?.trim().takeUnless { it.isNullOrEmpty() } ?: boundJid
+        val direction = if (receiver.equals(boundJid, ignoreCase = true)) {
+            "incoming"
+        } else {
+            "outgoing"
+        }
+
+        serviceScope.launch {
+            try {
+                val stored = audioMessageModule.processMessage(
+                    sender = sender,
+                    receiver = receiver,
+                    plainText = body,
+                    direction = direction
+                )
+                publishAudioMessage(stored)
+                sendAudioMetadataEvent(stored)
+            } catch (e: Exception) {
+                Log.e(TAG, "Audio pipeline failed for message stanza", e)
+            }
+        }
+    }
+
+    private fun preloadRecentAudioMessages() {
+        serviceScope.launch {
+            try {
+                _audioMessages.value = audioMessageModule.listRecent(200)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to preload recent audio messages", e)
+            }
+        }
+    }
+
+    private fun publishAudioMessage(item: AudioMessageEntity) {
+        _audioMessages.update { current ->
+            val next = listOf(item) + current.filterNot { it.id == item.id }
+            if (next.size > 200) next.take(200) else next
+        }
+    }
+
+    private suspend fun handleAudioListRequest(stanza: ParsedStanza.AudioListRequest): Boolean {
+        val iqId = stanza.id?.takeIf { it.isNotBlank() } ?: "audio-list-${System.currentTimeMillis()}"
+        val conversationId = stanza.conversationId?.trim().orEmpty()
+        val rows = try {
+            if (conversationId.isEmpty()) {
+                audioMessageModule.listRecent(100)
+            } else {
+                audioMessageModule.listConversation(conversationId, 100)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to list audio messages", e)
+            emptyList()
+        }
+
+        val itemsXml = buildString {
+            rows.forEach { row ->
+                append("<item")
+                append(" id='${escapeXmlAttribute(row.id)}'")
+                append(" conversationId='${escapeXmlAttribute(row.conversationId)}'")
+                append(" sender='${escapeXmlAttribute(row.sender)}'")
+                append(" receiver='${escapeXmlAttribute(row.receiver)}'")
+                append(" audioPath='${escapeXmlAttribute(row.audioPath)}'")
+                append(" audioUri='${escapeXmlAttribute("xmpp-audio://${row.id}")}'")
+                append(" durationMs='${row.audioDurationMs}'")
+                append(" timestamp='${row.timestamp}'")
+                append(" direction='${escapeXmlAttribute(row.direction)}'")
+                append(" codec='${escapeXmlAttribute(row.codec)}'")
+                append("/>")
+            }
+        }
+
+        val resultXml =
+            "<iq type='result' id='${escapeXmlAttribute(iqId)}'><query xmlns='$AUDIO_NS'>$itemsXml</query></iq>"
+        return sendRaw(resultXml)
+    }
+
+    private suspend fun handleAudioDecryptRequest(stanza: ParsedStanza.AudioDecryptRequest): Boolean {
+        val iqId = stanza.id?.takeIf { it.isNotBlank() } ?: "audio-decrypt-${System.currentTimeMillis()}"
+        val messageId = stanza.messageId?.trim().orEmpty()
+        if (messageId.isEmpty()) {
+            val malformed =
+                "<iq type='error' id='${escapeXmlAttribute(iqId)}'><error type='modify'><bad-request xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>"
+            return sendRaw(malformed)
+        }
+
+        val decrypted = try {
+            audioMessageModule.decryptText(messageId)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to decrypt audio message $messageId", e)
+            null
+        }
+
+        val payloadText = decrypted.orEmpty()
+        val resultXml =
+            "<iq type='result' id='${escapeXmlAttribute(iqId)}'><decrypt xmlns='$AUDIO_NS' messageId='${escapeXmlAttribute(messageId)}'><text>${escapeXmlText(payloadText)}</text></decrypt></iq>"
+        return sendRaw(resultXml)
+    }
+
+    private suspend fun sendAudioMetadataEvent(stored: AudioMessageEntity): Boolean {
+        val eventFrom = "audio-module@localhost/Broker"
+        val eventTo = synchronized(socketGuard) { boundJid }
+        val eventXml =
+            "<message from='${escapeXmlAttribute(eventFrom)}' to='${escapeXmlAttribute(eventTo)}' type='headline'><event xmlns='$AUDIO_NS' messageId='${escapeXmlAttribute(stored.id)}' conversationId='${escapeXmlAttribute(stored.conversationId)}' audioPath='${escapeXmlAttribute(stored.audioPath)}' audioUri='${escapeXmlAttribute("xmpp-audio://${stored.id}")}' durationMs='${stored.audioDurationMs}' encryption='${escapeXmlAttribute(AUDIO_ENCRYPTION)}' timestamp='${stored.timestamp}' direction='${escapeXmlAttribute(stored.direction)}' codec='${escapeXmlAttribute(stored.codec)}'/></message>"
+        return sendRaw(eventXml)
+    }
+
     private fun parseStanza(fragment: String): ParsedStanza {
         val trimmed = fragment.trim()
         if (trimmed.startsWith("</stream:stream", ignoreCase = true)) {
@@ -932,6 +1109,9 @@ class XMPPBrokerService : VpnService() {
             var iqId: String? = null
             var bindFound = false
             var bindResource: String? = null
+            var audioListRequested = false
+            var audioConversationId: String? = null
+            var audioDecryptMessageId: String? = null
             var msgFrom: String? = null
             var msgTo: String? = null
             var msgBody: String? = null
@@ -965,6 +1145,13 @@ class XMPPBrokerService : VpnService() {
                             bindFound = true
                         } else if (rootName == "iq" && bindFound && tag == "resource") {
                             bindResource = parser.nextText()
+                        } else if (rootName == "iq" && tag == "query" && parser.namespace == AUDIO_NS) {
+                            audioListRequested = true
+                            audioConversationId = parser.getAttributeValue(null, "conversationId")
+                                ?: parser.getAttributeValue(null, "conversation")
+                        } else if (rootName == "iq" && tag == "decrypt" && parser.namespace == AUDIO_NS) {
+                            audioDecryptMessageId = parser.getAttributeValue(null, "messageId")
+                                ?: parser.getAttributeValue(null, "id")
                         } else if (rootName == "message" && tag == "body") {
                             msgBody = parser.nextText()
                         }
@@ -978,7 +1165,16 @@ class XMPPBrokerService : VpnService() {
                 "starttls" -> ParsedStanza.StartTls
                 "auth" -> ParsedStanza.Auth(authMechanism, authPayload)
                 "response" -> ParsedStanza.Response(responsePayload)
-                "iq" -> if (iqType == "set" && bindFound) ParsedStanza.BindRequest(iqId, bindResource) else ParsedStanza.Unknown
+                "iq" -> when {
+                    iqType == "set" && bindFound -> ParsedStanza.BindRequest(iqId, bindResource)
+                    iqType == "get" && !audioDecryptMessageId.isNullOrBlank() ->
+                        ParsedStanza.AudioDecryptRequest(iqId, audioDecryptMessageId)
+
+                    iqType == "get" && audioListRequested ->
+                        ParsedStanza.AudioListRequest(iqId, audioConversationId)
+
+                    else -> ParsedStanza.Unknown
+                }
                 "message" -> ParsedStanza.Message(msgFrom, msgTo, msgBody)
                 else -> ParsedStanza.Unknown
             }
