@@ -19,13 +19,15 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.xmppserver.audio.AudioMessageEntity
+import com.example.xmppserver.util.dp
+import com.example.xmppserver.util.fullWidthWrapParams
+import com.example.xmppserver.util.toast
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -189,21 +191,21 @@ class MainActivity : AppCompatActivity() {
         if (messages.isEmpty()) {
             val empty = TextView(this).apply {
                 text = "No audio messages yet."
-                setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+                setPadding(dp(8), dp(8), dp(8), dp(8))
             }
-            audioListContainer.addView(empty, fullWidthWrap())
+            audioListContainer.addView(empty, fullWidthWrapParams())
             return
         }
 
         messages.take(100).forEach { item ->
-            audioListContainer.addView(buildAudioRow(item), fullWidthWrap(topMarginDp = 8))
+            audioListContainer.addView(buildAudioRow(item), fullWidthWrapParams(8))
         }
     }
 
     private fun buildAudioRow(item: AudioMessageEntity): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+            setPadding(this@MainActivity.dp(12), this@MainActivity.dp(10), this@MainActivity.dp(12), this@MainActivity.dp(10))
             setBackgroundColor(0x11FFFFFF)
         }
 
@@ -229,7 +231,7 @@ class MainActivity : AppCompatActivity() {
 
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8.dp(), 0, 0)
+            setPadding(0, this@MainActivity.dp(8), 0, 0)
         }
 
         val playButton = Button(this).apply {
@@ -245,7 +247,7 @@ class MainActivity : AppCompatActivity() {
         buttons.addView(
             playButton,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
+                marginEnd = this@MainActivity.dp(8)
             }
         )
         buttons.addView(
@@ -253,8 +255,8 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
 
-        card.addView(info, fullWidthWrap())
-        card.addView(buttons, fullWidthWrap())
+        card.addView(info, fullWidthWrapParams())
+        card.addView(buttons, fullWidthWrapParams())
         return card
     }
 
@@ -305,15 +307,15 @@ class MainActivity : AppCompatActivity() {
         audioListContainer.removeAllViews()
         val empty = TextView(this).apply {
             text = "No audio messages yet."
-            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        audioListContainer.addView(empty, fullWidthWrap())
+        audioListContainer.addView(empty, fullWidthWrapParams())
     }
 
     private fun buildUi(): LinearLayout {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16.dp(), 50.dp(), 16.dp(), 16.dp())
+            setPadding(dp(16), dp(50), dp(16), dp(16))
         }
 
         statusText = TextView(this).apply {
@@ -330,7 +332,7 @@ class MainActivity : AppCompatActivity() {
 
         val audioTitle = TextView(this).apply {
             text = "Audio Messages"
-            setPadding(0, 12.dp(), 0, 8.dp())
+            setPadding(0, this@MainActivity.dp(12), 0, this@MainActivity.dp(8))
         }
 
         audioListContainer = LinearLayout(this).apply {
@@ -367,13 +369,13 @@ class MainActivity : AppCompatActivity() {
 
         decryptedText = TextView(this).apply {
             text = "Decrypted Text:"
-            setPadding(0, 10.dp(), 0, 0)
+            setPadding(0, this@MainActivity.dp(10), 0, 0)
         }
 
-        root.addView(statusText, fullWidthWrap())
-        root.addView(serverToggleButton, fullWidthWrap(topMarginDp = 8))
-        root.addView(manageAccountsButton, fullWidthWrap(topMarginDp = 8))
-        root.addView(audioTitle, fullWidthWrap(topMarginDp = 8))
+        root.addView(statusText, fullWidthWrapParams())
+        root.addView(serverToggleButton, fullWidthWrapParams(8))
+        root.addView(manageAccountsButton, fullWidthWrapParams(8))
+        root.addView(audioTitle, fullWidthWrapParams(8))
         root.addView(
             audioScroll,
             LinearLayout.LayoutParams(
@@ -382,24 +384,13 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         )
-        root.addView(targetJidInput, fullWidthWrap(topMarginDp = 12))
-        root.addView(bodyInput, fullWidthWrap(topMarginDp = 8))
-        root.addView(sendButton, fullWidthWrap(topMarginDp = 12))
-        root.addView(decryptedText, fullWidthWrap(topMarginDp = 8))
+        root.addView(targetJidInput, fullWidthWrapParams(12))
+        root.addView(bodyInput, fullWidthWrapParams(8))
+        root.addView(sendButton, fullWidthWrapParams(12))
+        root.addView(decryptedText, fullWidthWrapParams(8))
 
         return root
     }
-
-    private fun fullWidthWrap(topMarginDp: Int = 0): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = topMarginDp.dp()
-        }
-    }
-
-    private fun Int.dp(): Int = (this * resources.displayMetrics.density).toInt()
 
     private fun requestVpnAndStart(service: XMPPBrokerService) {
         val prepareIntent = VpnService.prepare(this)
@@ -434,7 +425,4 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-    }
 }

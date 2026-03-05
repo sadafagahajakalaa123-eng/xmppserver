@@ -8,8 +8,11 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.example.xmppserver.data.AccountStore
+import com.example.xmppserver.util.dp
+import com.example.xmppserver.util.fullWidthWrapParams
+import com.example.xmppserver.util.toast
 
 class AccountManagerActivity : AppCompatActivity() {
 
@@ -71,7 +74,7 @@ class AccountManagerActivity : AppCompatActivity() {
     private fun buildUi(): LinearLayout {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16.dp(), 16.dp(), 16.dp(), 16.dp())
+            setPadding(this@AccountManagerActivity.dp(16), this@AccountManagerActivity.dp(16), this@AccountManagerActivity.dp(16), this@AccountManagerActivity.dp(16))
         }
 
         val title = TextView(this).apply {
@@ -81,11 +84,11 @@ class AccountManagerActivity : AppCompatActivity() {
 
         val help = TextView(this).apply {
             text = "Create local users for SASL PLAIN login."
-            setPadding(0, 8.dp(), 0, 8.dp())
+            setPadding(0, this@AccountManagerActivity.dp(8), 0, this@AccountManagerActivity.dp(8))
         }
 
         accountsListText = TextView(this).apply {
-            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+            setPadding(this@AccountManagerActivity.dp(8), this@AccountManagerActivity.dp(8), this@AccountManagerActivity.dp(8), this@AccountManagerActivity.dp(8))
         }
 
         val listScroll = ScrollView(this).apply {
@@ -116,8 +119,8 @@ class AccountManagerActivity : AppCompatActivity() {
             text = "Delete Account"
         }
 
-        root.addView(title, fullWidthWrap())
-        root.addView(help, fullWidthWrap())
+        root.addView(title, fullWidthWrapParams())
+        root.addView(help, fullWidthWrapParams())
         root.addView(
             listScroll,
             LinearLayout.LayoutParams(
@@ -126,26 +129,11 @@ class AccountManagerActivity : AppCompatActivity() {
                 1f
             )
         )
-        root.addView(usernameInput, fullWidthWrap(topMarginDp = 12))
-        root.addView(passwordInput, fullWidthWrap(topMarginDp = 8))
-        root.addView(saveButton, fullWidthWrap(topMarginDp = 12))
-        root.addView(deleteButton, fullWidthWrap(topMarginDp = 8))
+        root.addView(usernameInput, fullWidthWrapParams(12))
+        root.addView(passwordInput, fullWidthWrapParams(8))
+        root.addView(saveButton, fullWidthWrapParams(12))
+        root.addView(deleteButton, fullWidthWrapParams(8))
 
         return root
-    }
-
-    private fun fullWidthWrap(topMarginDp: Int = 0): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = topMarginDp.dp()
-        }
-    }
-
-    private fun Int.dp(): Int = (this * resources.displayMetrics.density).toInt()
-
-    private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }
