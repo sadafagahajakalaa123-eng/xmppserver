@@ -1,6 +1,7 @@
 package com.example.xmppserver.audio
 
 import android.content.Context
+import android.os.Environment
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 import java.security.MessageDigest
@@ -14,6 +15,13 @@ class AudioMessageModule(
     private val crypto = AesCrypto(secretKey)
     private val repository = AudioMessageRepository(context)
     private val toneSynthesizer = EncryptedToneAudioSynthesizer()
+
+    /** Base directory for audio files (external storage when available). */
+    private val audioBaseDir: File
+        get() {
+            val external = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+            return File(external ?: context.filesDir, "XMPPServer/messages")
+        }
 
     suspend fun processMessage(
         sender: String,
@@ -32,8 +40,8 @@ class AudioMessageModule(
         val encryptedText = crypto.encrypt(body)
 
         val outputFile = File(
-            context.filesDir,
-            "messages/$conversationId/${direction}_${timestamp}.wav"
+            audioBaseDir,
+            "$conversationId/${direction}_${timestamp}.wav"
         )
         val durationMs = toneSynthesizer.synthesizeToWavFromCipher(encryptedText, outputFile)
 
