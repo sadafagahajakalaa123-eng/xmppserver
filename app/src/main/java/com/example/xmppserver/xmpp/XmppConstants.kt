@@ -6,6 +6,21 @@ package com.example.xmppserver.xmpp
 object XmppConstants {
     const val AUDIO_NS = "urn:xmpp:audio:1"
     const val AUDIO_ENCRYPTION = "AES-256-GCM"
+    const val DISCO_INFO_NS = "http://jabber.org/protocol/disco#info"
+    const val DISCO_ITEMS_NS = "http://jabber.org/protocol/disco#items"
+    const val FEATURE_NEG_NS = "http://jabber.org/protocol/feature-neg"
+    const val X_DATA_NS = "jabber:x:data"
+    const val ROSTER_NS = "jabber:iq:roster"
+    const val SESSION_NS = "urn:ietf:params:xml:ns:xmpp-session"
+    const val PING_NS = "urn:xmpp:ping"
+    const val VERSION_NS = "jabber:iq:version"
+
+    // XEP-0096 SI File Transfer
+    const val SI_NS = "http://jabber.org/protocol/si"
+    const val SI_FILE_PROFILE = "http://jabber.org/protocol/si/profile/file-transfer"
+
+    // XEP-0047 In-Band Bytestreams
+    const val IBB_NS = "http://jabber.org/protocol/ibb"
     const val PORT_STARTTLS = 5222
     const val PORT_DIRECT_TLS = 5223
 

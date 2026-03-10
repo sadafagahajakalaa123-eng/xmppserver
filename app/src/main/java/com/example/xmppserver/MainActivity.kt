@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import android.net.Uri
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -30,7 +31,9 @@ import com.example.xmppserver.util.fullWidthWrapParams
 import com.example.xmppserver.util.toast
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -50,8 +53,38 @@ class MainActivity : AppCompatActivity() {
     private lateinit var targetJidInput: EditText
     private lateinit var bodyInput: EditText
     private lateinit var sendButton: Button
+    private lateinit var sendFileButton: Button
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri ?: return@registerForActivityResult
+        val targetJid = targetJidInput.text?.toString()?.trim().orEmpty()
+        if (targetJid.isEmpty()) {
+            toast("Enter Target JID first")
+            return@registerForActivityResult
+        }
+        val service = brokerService ?: return@registerForActivityResult
+        if (!isBound || !service.isServerRunning.value) {
+            toast("Server not running")
+            return@registerForActivityResult
+        }
+        lifecycleScope.launch {
+            try {
+                val path = getPathFromUri(uri) ?: run {
+                    toast("Could not access file")
+                    return@launch
+                }
+                val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                val ok = withContext(Dispatchers.IO) {
+                    service.sendFileToClient(targetJid, path, fileName, mime)
+                }
+                if (ok) toast("File sent") else toast("File send failed")
+            } catch (e: Exception) {
+                toast("Error: ${e.message}")
+            }
+        }
+    }
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
@@ -81,6 +114,7 @@ class MainActivity : AppCompatActivity() {
             statusText.text = "Service disconnected"
             serverToggleButton.text = "Start Server"
             sendButton.isEnabled = false
+            sendFileButton.isEnabled = false
             clearAudioList()
         }
     }
@@ -133,6 +167,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        sendFileButton.setOnClickListener {
+            filePickerLauncher.launch(arrayOf("*/*"))
+        }
     }
 
     override fun onStart() {
@@ -169,7 +207,9 @@ class MainActivity : AppCompatActivity() {
             }
             launch {
                 service.isServerRunning.collectLatest {
-                    sendButton.isEnabled = service.isServerRunning.value
+                    val enabled = service.isServerRunning.value
+                    sendButton.isEnabled = enabled
+                    sendFileButton.isEnabled = enabled
                     updateCombinedToggleButton(service)
                 }
             }
@@ -367,6 +407,11 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
         }
 
+        sendFileButton = Button(this).apply {
+            text = "Send file"
+            isEnabled = false
+        }
+
         decryptedText = TextView(this).apply {
             text = "Decrypted Text:"
             setPadding(0, this@MainActivity.dp(10), 0, 0)
@@ -386,7 +431,8 @@ class MainActivity : AppCompatActivity() {
         )
         root.addView(targetJidInput, fullWidthWrapParams(12))
         root.addView(bodyInput, fullWidthWrapParams(8))
-        root.addView(sendButton, fullWidthWrapParams(12))
+        root.addView(sendButton, fullWidthWrapParams(8))
+        root.addView(sendFileButton, fullWidthWrapParams(8))
         root.addView(decryptedText, fullWidthWrapParams(8))
 
         return root
@@ -412,6 +458,20 @@ class MainActivity : AppCompatActivity() {
     private fun updateCombinedToggleButton(service: XMPPBrokerService) {
         val running = service.isServerRunning.value || service.isVpnRunning.value
         serverToggleButton.text = if (running) "Stop Server" else "Start Server"
+    }
+
+    private fun getPathFromUri(uri: Uri): String? {
+        return try {
+            val file = java.io.File(cacheDir, "send_file_${System.currentTimeMillis()}")
+            contentResolver.openInputStream(uri)?.use { input ->
+                file.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (file.exists()) file.absolutePath else null
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun ensureMediaReadPermission() {
