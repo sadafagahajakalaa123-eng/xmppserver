@@ -284,6 +284,11 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { decryptAudio(item.id) }
         }
 
+        val resendButton = Button(this).apply {
+            text = "Resend"
+            setOnClickListener { resendDecryptedAudio(item.id) }
+        }
+
         buttons.addView(
             playButton,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -297,6 +302,12 @@ class MainActivity : AppCompatActivity() {
 
         card.addView(info, fullWidthWrapParams())
         card.addView(buttons, fullWidthWrapParams())
+        card.addView(
+            resendButton,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = this@MainActivity.dp(8)
+            }
+        )
         return card
     }
 
@@ -327,6 +338,22 @@ class MainActivity : AppCompatActivity() {
                 "Decrypted Text: not found or failed"
             } else {
                 "Decrypted Text: $text"
+            }
+        }
+    }
+
+    private fun resendDecryptedAudio(messageId: String) {
+        val service = brokerService
+        if (!isBound || service == null) {
+            toast("Service not connected yet")
+            return
+        }
+        lifecycleScope.launch {
+            val ok = service.resendDecryptedAudioMessage(messageId)
+            if (ok) {
+                toast("Resent to client")
+            } else {
+                toast("Resend failed (no matching client or decrypt failed)")
             }
         }
     }

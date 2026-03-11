@@ -325,6 +325,39 @@ class XMPPBrokerService : VpnService() {
         return audioMessageModule.decryptText(messageId)
     }
 
+    suspend fun resendDecryptedAudioMessage(messageId: String): Boolean {
+        val entity = audioMessageModule.getMessageById(messageId) ?: return false
+        val text = audioMessageModule.decryptText(messageId)?.trim().orEmpty()
+        if (text.isEmpty()) return false
+
+        val sessionsSnapshot = getEstablishedSessionsSnapshot()
+        if (sessionsSnapshot.isEmpty()) return false
+
+        val receiverBare = bareJid(entity.receiver)
+        val targetSessions = sessionsSnapshot.filter {
+            it.boundJid.equals(entity.receiver, ignoreCase = true) ||
+                bareJid(it.boundJid) == receiverBare
+        }
+        if (targetSessions.isEmpty()) return false
+
+        var sentAny = false
+        for (session in targetSessions) {
+            val xml =
+                "<message from='${XmlUtils.escapeAttribute(entity.sender)}' to='${XmlUtils.escapeAttribute(session.boundJid)}' type='chat'><body>${XmlUtils.escapeText(text)}</body></message>"
+            if (sendRaw(session, xml)) {
+                sentAny = true
+            }
+        }
+        if (sentAny) {
+            _status.value = "Resent decrypted message to ${entity.receiver}"
+        }
+        return sentAny
+    }
+
+    private fun bareJid(value: String): String {
+        return value.substringBefore('/').trim().lowercase(Locale.US)
+    }
+
     fun conversationIdFor(senderJid: String, receiverJid: String): String {
         return audioMessageModule.conversationIdFor(senderJid, receiverJid)
     }
