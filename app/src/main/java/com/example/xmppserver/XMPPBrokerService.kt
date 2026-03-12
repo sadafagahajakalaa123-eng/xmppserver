@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.MediaPlayer
 import android.net.VpnService
 import android.os.Binder
 import android.os.Build
@@ -35,7 +36,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -59,105 +59,14 @@ import java.security.Security
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
 class XMPPBrokerService : VpnService() {
 
-    data class InterceptedMessage(
-        val from: String,
-        val to: String,
-        val body: String,
-        val timestampMillis: Long = System.currentTimeMillis()
-    )
-
-    private data class PendingIncomingFileOffer(
-        val senderJid: String,
-        val iqId: String,
-        val siId: String,
-        val fileName: String,
-        val mimeType: String,
-        val fileSize: Long
-    )
-
-    private data class ActiveIncomingIbbTransfer(
-        val senderJid: String,
-        val sid: String,
-        val fileName: String,
-        val mimeType: String,
-        val expectedSize: Long,
-        val targetFile: File,
-        val output: OutputStream,
-        var receivedBytes: Long = 0
-    )
-
-    private class ClientSession(
-        val sessionId: String,
-        socket: Socket,
-        input: InputStream,
-        output: OutputStream,
-        initialState: HandshakeState
-    ) {
-        @Volatile
-        var socket: Socket = socket
-
-        @Volatile
-        var input: InputStream = input
-
-        @Volatile
-        var output: OutputStream = output
-
-        @Volatile
-        var handshakeState: HandshakeState = initialState
-
-        @Volatile
-        var authenticatedUsername: String? = null
-
-        @Volatile
-        var boundJid: String = "user@localhost/Android"
-
-        @Volatile
-        var readerJob: Job? = null
-
-        val writeMutex = Mutex()
-        val transferGuard = Any()
-        val iqResultDeferreds = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
-        val pendingIncomingFileOffers = ArrayDeque<PendingIncomingFileOffer>()
-        val activeIncomingIbbTransfers = ConcurrentHashMap<String, ActiveIncomingIbbTransfer>()
-    }
-
     inner class LocalBinder : Binder() {
         fun getService(): XMPPBrokerService = this@XMPPBrokerService
-    }
-
-    private enum class HandshakeState {
-        WAIT_STREAM_INIT,
-        WAIT_STARTTLS,
-        WAIT_STREAM_TLS,
-        WAIT_AUTH,
-        WAIT_AUTH_RESPONSE,
-        WAIT_STREAM_POST_AUTH,
-        WAIT_BIND,
-        ESTABLISHED
-    }
-
-    private enum class ReaderAction {
-        CONTINUE,
-        RESTART_READER,
-        STOP_SESSION
-    }
-
-    private enum class AuthResult {
-        SUCCESS,
-        FAILED,
-        IO_ERROR
-    }
-
-    private enum class ConnectionMode {
-        STARTTLS,
-        DIRECT_TLS
     }
 
     companion object {
@@ -172,6 +81,8 @@ class XMPPBrokerService : VpnService() {
     private val socketGuard = Any()
     private val sessionGuard = Any()
     private val vpnGuard = Any()
+    private val playbackGuard = Any()
+    private val playbackQueue = ArrayDeque<String>()
 
     @Volatile
     private var serverSocketStartTls: ServerSocket? = null
@@ -198,6 +109,12 @@ class XMPPBrokerService : VpnService() {
 
     @Volatile
     private var vpnDrainJob: Job? = null
+
+    @Volatile
+    private var playbackPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var isPlayingEncryptedAudio = false
 
     private val _messages = MutableStateFlow<List<InterceptedMessage>>(emptyList())
     val messages: StateFlow<List<InterceptedMessage>> = _messages.asStateFlow()
@@ -257,6 +174,7 @@ class XMPPBrokerService : VpnService() {
         stopInternalVpn()
         stopServer()
         audioMessageModule.shutdownNow()
+        stopEncryptedAudioPlayback()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -290,6 +208,7 @@ class XMPPBrokerService : VpnService() {
                 if (storedAudio != null) {
                     publishAudioMessage(storedAudio)
                     sendAudioMetadataEvent(session, storedAudio)
+                    enqueueEncryptedAudio(storedAudio.audioPath)
                 }
             }
         }
@@ -496,18 +415,6 @@ class XMPPBrokerService : VpnService() {
                 .addAddress("10.200.0.1", 32)
                 // Keep a local virtual network active without hijacking all routes.
                 .addRoute("10.200.0.255", 32)
-
-            try {
-                builder.addAllowedApplication("im.blabber.messenger")
-            } catch (e: Exception) {
-                Log.w(TAG, "Blabber package not found for VPN allowlist: ${e.message}")
-            }
-
-            try {
-                builder.addAllowedApplication(packageName)
-            } catch (e: Exception) {
-                Log.w(TAG, "Own package not found for VPN allowlist: ${e.message}")
-            }
 
             val iface = builder.establish()
             if (iface == null) {
@@ -947,12 +854,11 @@ class XMPPBrokerService : VpnService() {
                 }
             }
 
-            HandshakeState.ESTABLISHED -> {
-                when (stanza) {
-                    is ParsedStanza.Message -> {
-                        publishIncomingMessage(stanza)
-                        handleMessageAudioPipeline(session, stanza)
-                    }
+                HandshakeState.ESTABLISHED -> {
+                    when (stanza) {
+                        is ParsedStanza.Message -> {
+                            handleIncomingMessage(session, stanza)
+                        }
                     is ParsedStanza.Presence -> {
                         handlePresence(session, stanza)
                     }
@@ -1071,8 +977,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handlePingRequest(session: ClientSession, stanza: ParsedStanza.PingRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "ping-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: session.boundJid
         val resultXml =
             "<iq type='result' id='${XmlUtils.escapeAttribute(iqId)}' from='${XmlUtils.escapeAttribute(responder)}' to='${XmlUtils.escapeAttribute(requester)}'/>"
@@ -1080,8 +986,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleRosterRequest(session: ClientSession, stanza: ParsedStanza.RosterRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "roster-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: session.boundJid
         val resultXml =
             "<iq type='result' id='${XmlUtils.escapeAttribute(iqId)}' from='${XmlUtils.escapeAttribute(responder)}' to='${XmlUtils.escapeAttribute(requester)}'><query xmlns='${XmppConstants.ROSTER_NS}' ver='1'/></iq>"
@@ -1089,8 +995,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleSessionRequest(session: ClientSession, stanza: ParsedStanza.SessionRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "session-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: session.boundJid
         val resultXml =
             "<iq type='result' id='${XmlUtils.escapeAttribute(iqId)}' from='${XmlUtils.escapeAttribute(responder)}' to='${XmlUtils.escapeAttribute(requester)}'/>"
@@ -1098,8 +1004,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleVersionRequest(session: ClientSession, stanza: ParsedStanza.VersionRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "version-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: session.boundJid
         val resultXml =
             "<iq type='result' id='${XmlUtils.escapeAttribute(iqId)}' from='${XmlUtils.escapeAttribute(responder)}' to='${XmlUtils.escapeAttribute(requester)}'><query xmlns='${XmppConstants.VERSION_NS}'><name>Local XMPP Mini-Server Broker</name><version>1.0</version><os>Android</os></query></iq>"
@@ -1107,8 +1013,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleGenericIq(session: ClientSession, stanza: ParsedStanza.IqGeneric): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "iq-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: session.boundJid
         val errorXml =
             "<iq type='error' id='${XmlUtils.escapeAttribute(iqId)}' from='${XmlUtils.escapeAttribute(responder)}' to='${XmlUtils.escapeAttribute(requester)}'><error type='cancel'><feature-not-implemented xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>"
@@ -1116,8 +1022,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleDiscoInfoRequest(session: ClientSession, stanza: ParsedStanza.DiscoInfoRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "disco-info-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val addressedTo = stanza.iqTo.orEmpty()
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: "localhost"
         val isContactEntity = addressedTo.contains("@")
@@ -1144,8 +1050,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun handleDiscoItemsRequest(session: ClientSession, stanza: ParsedStanza.DiscoItemsRequest): Boolean {
-        val iqId = stanza.iqId ?: return false
-        val requester = stanza.iqFrom ?: return false
+        val iqId = stanza.iqId ?: "disco-items-${System.currentTimeMillis()}"
+        val requester = stanza.iqFrom ?: session.boundJid
         val responder = stanza.iqTo?.takeIf { it.isNotBlank() } ?: "localhost"
         val nodeAttr = stanza.node?.takeIf { it.isNotBlank() }?.let {
             " node='${XmlUtils.escapeAttribute(it)}'"
@@ -1493,6 +1399,12 @@ class XMPPBrokerService : VpnService() {
         }
     }
 
+    private suspend fun handleIncomingMessage(session: ClientSession, stanza: ParsedStanza.Message) {
+        publishIncomingMessage(stanza)
+        handleMessageAudioPipeline(session, stanza)
+        routeMessageToRecipients(session, stanza)
+    }
+
     private fun publishIncomingMessage(stanza: ParsedStanza.Message) {
         val item = InterceptedMessage(
             from = stanza.from.orEmpty(),
@@ -1502,6 +1414,27 @@ class XMPPBrokerService : VpnService() {
         _messages.update { current ->
             val next = current + item
             if (next.size > 200) next.takeLast(200) else next
+        }
+    }
+
+    private suspend fun routeMessageToRecipients(session: ClientSession, stanza: ParsedStanza.Message) {
+        val toJid = stanza.to?.trim().orEmpty()
+        val body = stanza.body?.trim().orEmpty()
+        if (toJid.isEmpty() || body.isEmpty()) return
+
+        val fromJid = stanza.from?.trim().takeUnless { it.isNullOrEmpty() } ?: session.boundJid
+        val targetBare = bareJid(toJid)
+        val targets = getEstablishedSessionsSnapshot().filter {
+            it.sessionId != session.sessionId &&
+                (it.boundJid.equals(toJid, ignoreCase = true) || bareJid(it.boundJid) == targetBare)
+        }
+
+        if (targets.isEmpty()) return
+
+        val xml =
+            "<message from='${XmlUtils.escapeAttribute(fromJid)}' to='${XmlUtils.escapeAttribute(toJid)}' type='chat'><body>${XmlUtils.escapeText(body)}</body></message>"
+        targets.forEach { target ->
+            sendRaw(target, xml)
         }
     }
 
@@ -1527,6 +1460,7 @@ class XMPPBrokerService : VpnService() {
                 )
                 publishAudioMessage(stored)
                 sendAudioMetadataEvent(session, stored)
+                enqueueEncryptedAudio(stored.audioPath)
             } catch (e: Exception) {
                 Log.e(TAG, "Audio pipeline failed for message stanza", e)
             }
@@ -1548,6 +1482,72 @@ class XMPPBrokerService : VpnService() {
             val next = listOf(item) + current.filterNot { it.id == item.id }
             if (next.size > 200) next.take(200) else next
         }
+    }
+
+    private fun enqueueEncryptedAudio(path: String) {
+        serviceScope.launch(Dispatchers.Main) {
+            synchronized(playbackGuard) {
+                playbackQueue.addLast(path)
+                if (!isPlayingEncryptedAudio) {
+                    playNextEncryptedAudioLocked()
+                }
+            }
+        }
+    }
+
+    private fun playNextEncryptedAudioLocked() {
+        val next = playbackQueue.remove()
+        if (next == null) {
+            isPlayingEncryptedAudio = false
+            return
+        }
+        stopEncryptedAudioPlaybackLocked()
+        isPlayingEncryptedAudio = true
+        try {
+            playbackPlayer = MediaPlayer().apply {
+                this.setDataSource(next)
+                setOnCompletionListener { handleEncryptedAudioComplete() }
+                setOnErrorListener { _, _, _ ->
+                    handleEncryptedAudioComplete()
+                    true
+                }
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to play encrypted audio", e)
+            stopEncryptedAudioPlaybackLocked()
+            playNextEncryptedAudioLocked()
+        }
+    }
+
+    private fun handleEncryptedAudioComplete() {
+        serviceScope.launch(Dispatchers.Main) {
+            synchronized(playbackGuard) {
+                stopEncryptedAudioPlaybackLocked()
+                playNextEncryptedAudioLocked()
+            }
+        }
+    }
+
+    private fun stopEncryptedAudioPlayback() {
+        synchronized(playbackGuard) {
+            playbackQueue.clear()
+            stopEncryptedAudioPlaybackLocked()
+            isPlayingEncryptedAudio = false
+        }
+    }
+
+    private fun stopEncryptedAudioPlaybackLocked() {
+        try {
+            playbackPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            playbackPlayer?.release()
+        } catch (_: Exception) {
+        }
+        playbackPlayer = null
     }
 
     private suspend fun handleAudioListRequest(session: ClientSession, stanza: ParsedStanza.AudioListRequest): Boolean {
