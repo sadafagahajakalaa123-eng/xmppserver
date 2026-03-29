@@ -1,11 +1,18 @@
 package com.example.xmppserver
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.VpnService
 import android.os.Binder
 import android.os.Build
@@ -13,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.annotation.RequiresPermission
 import androidx.core.app.NotificationCompat
 import com.example.xmppserver.audio.AudioMessageEntity
 import com.example.xmppserver.audio.AudioMessageModule
@@ -40,6 +48,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.BufferedReader
@@ -74,8 +83,13 @@ class XMPPBrokerService : VpnService() {
         private const val CHANNEL_ID = "xmpp_broker_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TLS_KEYSTORE_ASSET_PATH = "tls/server_keystore.p12"
-    }
+        private const val MIC_SAMPLE_RATE = 16_000
+        private const val MIC_SILENCE_RMS = 900
+        private const val MIC_SILENCE_MS = 800
+        private const val MIC_MIN_SEGMENT_MS = 300
+        private const val MIC_MAX_SEGMENT_MS = 12_000
 
+    }
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val socketGuard = Any()
@@ -116,6 +130,17 @@ class XMPPBrokerService : VpnService() {
     @Volatile
     private var isPlayingEncryptedAudio = false
 
+    private val micGuard = Any()
+
+    @Volatile
+    private var micJob: Job? = null
+
+    @Volatile
+    private var micRecorder: AudioRecord? = null
+
+    @Volatile
+    private var micStopRequested = false
+
     private val _messages = MutableStateFlow<List<InterceptedMessage>>(emptyList())
     val messages: StateFlow<List<InterceptedMessage>> = _messages.asStateFlow()
     private val _audioMessages = MutableStateFlow<List<AudioMessageEntity>>(emptyList())
@@ -129,6 +154,8 @@ class XMPPBrokerService : VpnService() {
     val isServerRunning: StateFlow<Boolean> = _isServerRunning.asStateFlow()
     private val _isVpnRunning = MutableStateFlow(false)
     val isVpnRunning: StateFlow<Boolean> = _isVpnRunning.asStateFlow()
+    private val _isMicCapturing = MutableStateFlow(false)
+    val isMicCapturing: StateFlow<Boolean> = _isMicCapturing.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -175,6 +202,8 @@ class XMPPBrokerService : VpnService() {
         stopServer()
         audioMessageModule.shutdownNow()
         stopEncryptedAudioPlayback()
+        stopMicCapture()
+        micJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -271,6 +300,46 @@ class XMPPBrokerService : VpnService() {
             _status.value = "Resent decrypted message to ${entity.receiver}"
         }
         return sentAny
+    }
+
+    suspend fun processEncryptedAudioFile(filePath: String): Boolean {
+        val file = File(filePath)
+        if (!file.exists() || !file.isFile) {
+            Log.w(TAG, "Audio file decode failed: missing file $filePath")
+            return false
+        }
+
+        val decoded = audioMessageModule.decodeMessageFromWav(file)
+            ?: decodeFromAnyAudioFile(file)
+        if (decoded == null) {
+            Log.w(TAG, "Audio file decode failed: invalid payload")
+            return false
+        }
+        val sender = decoded.sender.trim()
+        val receiver = decoded.receiver.trim()
+        val body = decoded.body.trim()
+        Log.i(TAG, "File decode result sender=$sender receiver=$receiver body=$body")
+        if (sender.isEmpty() || receiver.isEmpty() || body.isEmpty()) {
+            Log.w(TAG, "Audio file decode failed: empty fields")
+            return false
+        }
+
+        val sent = sendMessageToJid(sender, receiver, body)
+        _status.value = if (sent) {
+            "Audio file message sent to $receiver"
+        } else {
+            "No connected client for $receiver"
+        }
+        return sent
+    }
+
+    private suspend fun decodeFromAnyAudioFile(file: File): AudioMessageModule.DecodedAudioMessage? {
+        val pcm = decodeAudioFileToPcm16Mono(file) ?: return null
+        val wavFile = File(cacheDir, "decode_${System.currentTimeMillis()}.wav")
+        writeWavFile(wavFile, pcm, MIC_SAMPLE_RATE)
+        val decoded = audioMessageModule.decodeMessageFromWav(wavFile)
+        runCatching { wavFile.delete() }
+        return decoded
     }
 
     private fun bareJid(value: String): String {
@@ -456,6 +525,372 @@ class XMPPBrokerService : VpnService() {
         } catch (_: IOException) {
         }
         _isVpnRunning.value = false
+    }
+
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+    fun startMicCapture(): Boolean {
+        synchronized(micGuard) {
+            if (micJob?.isActive == true) return true
+            micStopRequested = false
+        }
+
+        val minBuffer = AudioRecord.getMinBufferSize(
+            MIC_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) {
+            _status.value = "Mic init failed: invalid buffer size"
+            return false
+        }
+
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            MIC_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuffer
+        )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            _status.value = "Mic init failed"
+            return false
+        }
+
+        synchronized(micGuard) {
+            micRecorder = recorder
+        }
+        _isMicCapturing.value = true
+        _status.value = "Mic capture started"
+
+        recorder.startRecording()
+        micJob = serviceScope.launch(Dispatchers.IO) {
+            val buffer = ByteArray(minBuffer)
+            val pcmOut = ByteArrayOutputStream()
+            val bytesPerMs = (MIC_SAMPLE_RATE * 2) / 1000
+            val minSegmentBytes = MIC_MIN_SEGMENT_MS * bytesPerMs
+            val maxSegmentBytes = MIC_MAX_SEGMENT_MS * bytesPerMs
+            var inSegment = false
+            var silentMs = 0
+            var segmentBytes = 0
+            try {
+                while (currentCoroutineContext().isActive && !micStopRequested) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        val isSilent = isSilentPcm(buffer, read)
+                       
+                        if (!inSegment) {
+                            if (!isSilent) {
+                                inSegment = true
+                                silentMs = 0
+                                segmentBytes = 0
+                                pcmOut.reset()
+                               
+                                pcmOut.write(buffer, 0, read)
+                                segmentBytes += read
+                            }
+                        } else {
+                            pcmOut.write(buffer, 0, read)
+                            segmentBytes += read
+                            val readMs = if (bytesPerMs > 0) read / bytesPerMs else 0
+                            silentMs = if (isSilent) silentMs + readMs else 0
+                            if (silentMs >= MIC_SILENCE_MS || segmentBytes >= maxSegmentBytes) {
+                                if (segmentBytes >= minSegmentBytes) {
+                                    val wavFile = File(cacheDir, "mic_capture_${System.currentTimeMillis()}.wav")
+                                    writeWavFile(wavFile, pcmOut.toByteArray(), MIC_SAMPLE_RATE)
+                                    handleDecodedMicWav(wavFile)
+                                    runCatching { wavFile.delete() }
+                                }
+                                inSegment = false
+                                silentMs = 0
+                                segmentBytes = 0
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Mic capture failed", e)
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                recorder.release()
+                synchronized(micGuard) {
+                    micRecorder = null
+                }
+                _isMicCapturing.value = false
+                micStopRequested = false
+            }
+
+            if (inSegment && segmentBytes >= minSegmentBytes) {
+                val wavFile = File(cacheDir, "mic_capture_${System.currentTimeMillis()}.wav")
+                writeWavFile(wavFile, pcmOut.toByteArray(), MIC_SAMPLE_RATE)
+                handleDecodedMicWav(wavFile)
+                runCatching { wavFile.delete() }
+            }
+        }
+        return true
+    }
+
+    fun stopMicCapture() {
+        synchronized(micGuard) {
+            micStopRequested = true
+        }
+        _status.value = "Mic capture stopping..."
+    }
+
+    private suspend fun handleDecodedMicWav(file: File) {
+        val decoded = audioMessageModule.decodeMessageFromWav(file)
+        if (decoded == null) {
+            _status.value = "Mic decode failed"
+            Log.w(TAG, "Mic decode failed: invalid payload")
+            return
+        }
+        val sender = decoded.sender.trim()
+        val receiver = decoded.receiver.trim()
+        val body = decoded.body.trim()
+        Log.i(TAG, "Mic decode result sender=$sender receiver=$receiver body=$body")
+        if (sender.isEmpty() || receiver.isEmpty() || body.isEmpty()) {
+            _status.value = "Mic decode incomplete"
+            return
+        }
+        val sent = sendMessageToJid(sender, receiver, body)
+        _status.value = if (sent) {
+            "Mic message sent to $receiver"
+        } else {
+            "No connected client for $receiver"
+        }
+    }
+
+    private fun writeWavFile(file: File, pcmData: ByteArray, sampleRate: Int) {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = channels * (bitsPerSample / 8)
+        val subchunk2Size = pcmData.size
+        val chunkSize = 36 + subchunk2Size
+
+        FileOutputStream(file).use { fos ->
+            fos.write("RIFF".toByteArray(Charsets.US_ASCII))
+            writeIntLe(fos, chunkSize)
+            fos.write("WAVE".toByteArray(Charsets.US_ASCII))
+
+            fos.write("fmt ".toByteArray(Charsets.US_ASCII))
+            writeIntLe(fos, 16)
+            writeShortLe(fos, 1)
+            writeShortLe(fos, channels.toShort())
+            writeIntLe(fos, sampleRate)
+            writeIntLe(fos, byteRate)
+            writeShortLe(fos, blockAlign.toShort())
+            writeShortLe(fos, bitsPerSample.toShort())
+
+            fos.write("data".toByteArray(Charsets.US_ASCII))
+            writeIntLe(fos, subchunk2Size)
+            fos.write(pcmData)
+        }
+    }
+
+    private fun writeIntLe(out: FileOutputStream, value: Int) {
+        out.write(value and 0xFF)
+        out.write((value ushr 8) and 0xFF)
+        out.write((value ushr 16) and 0xFF)
+        out.write((value ushr 24) and 0xFF)
+    }
+
+    private fun writeShortLe(out: FileOutputStream, value: Short) {
+        out.write(value.toInt() and 0xFF)
+        out.write((value.toInt() ushr 8) and 0xFF)
+    }
+
+    private fun isSilentPcm(buffer: ByteArray, length: Int): Boolean {
+        if (length < 2) return true
+        var sum = 0L
+        var count = 0
+        var i = 0
+        while (i + 1 < length) {
+            val sample = (buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)
+            val signed = sample.toShort().toInt()
+            sum += (signed * signed).toLong()
+            count++
+            i += 2
+        }
+        if (count == 0) return true
+        val avgPower = sum / count
+        val threshold = MIC_SILENCE_RMS.toLong() * MIC_SILENCE_RMS.toLong()
+        return avgPower < threshold
+    }
+
+    
+
+    private fun decodeAudioFileToPcm16Mono(file: File): ByteArray? {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var selectedTrack = -1
+        var sampleRate = MIC_SAMPLE_RATE
+        var channelCount = 1
+        var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+        try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    selectedTrack = i
+                    extractor.selectTrack(i)
+                    channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    codec = MediaCodec.createDecoderByType(mime)
+                    codec.configure(format, null, null, 0)
+                    codec.start()
+                    break
+                }
+            }
+            if (selectedTrack == -1 || codec == null) return null
+
+            val pcmOut = ByteArrayOutputStream()
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIndex = codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        val buffer = codec.getInputBuffer(inIndex) ?: continue
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(
+                                inIndex,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputDone = true
+                        } else {
+                            val timeUs = extractor.sampleTime
+                            codec.queueInputBuffer(inIndex, 0, size, timeUs, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIndex >= 0 -> {
+                        val outBuffer = codec.getOutputBuffer(outIndex) ?: continue
+                        val chunk = ByteArray(info.size)
+                        outBuffer.get(chunk)
+                        outBuffer.clear()
+                        if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                            val floats = FloatArray(chunk.size / 4)
+                            java.nio.ByteBuffer.wrap(chunk)
+                                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                                .asFloatBuffer()
+                                .get(floats)
+                            val shorts = ShortArray(floats.size) { i ->
+                                (floats[i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
+                            }
+                            pcmOut.write(shortsToBytesLE(shorts))
+                        } else {
+                            pcmOut.write(chunk)
+                        }
+                        codec.releaseOutputBuffer(outIndex, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = codec.outputFormat
+                        if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channelCount = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                    }
+                }
+            }
+
+            var pcmBytes = pcmOut.toByteArray()
+            if (pcmBytes.isEmpty()) return null
+
+            var samples = bytesToShortsLE(pcmBytes)
+            if (channelCount > 1) {
+                samples = downmixToMono(samples, channelCount)
+            }
+            if (sampleRate != MIC_SAMPLE_RATE) {
+                samples = resampleLinear(samples, sampleRate, MIC_SAMPLE_RATE)
+            }
+            return shortsToBytesLE(samples)
+        } catch (e: Exception) {
+            Log.w(TAG, "Audio decode failed for ${file.name}", e)
+            return null
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun bytesToShortsLE(bytes: ByteArray): ShortArray {
+        val count = bytes.size / 2
+        val out = ShortArray(count)
+        var i = 0
+        var j = 0
+        while (i + 1 < bytes.size) {
+            val value = (bytes[i].toInt() and 0xFF) or (bytes[i + 1].toInt() shl 8)
+            out[j] = value.toShort()
+            i += 2
+            j++
+        }
+        return out
+    }
+
+    private fun shortsToBytesLE(samples: ShortArray): ByteArray {
+        val out = ByteArray(samples.size * 2)
+        var i = 0
+        for (s in samples) {
+            out[i] = (s.toInt() and 0xFF).toByte()
+            out[i + 1] = ((s.toInt() ushr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
+    }
+
+    private fun downmixToMono(samples: ShortArray, channels: Int): ShortArray {
+        if (channels <= 1) return samples
+        val frames = samples.size / channels
+        val mono = ShortArray(frames)
+        var idx = 0
+        for (i in 0 until frames) {
+            var sum = 0
+            for (c in 0 until channels) {
+                sum += samples[idx++].toInt()
+            }
+            mono[i] = (sum / channels).toShort()
+        }
+        return mono
+    }
+
+    private fun resampleLinear(samples: ShortArray, srcRate: Int, dstRate: Int): ShortArray {
+        if (srcRate == dstRate) return samples
+        val outCount = ((samples.size.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
+        val out = ShortArray(outCount)
+        val scale = srcRate.toDouble() / dstRate.toDouble()
+        for (i in 0 until outCount) {
+            val srcPos = i * scale
+            val idx = srcPos.toInt()
+            val frac = srcPos - idx
+            val s0 = samples[idx]
+            val s1 = samples.getOrElse(idx + 1) { s0 }
+            val value = (s0 * (1.0 - frac) + s1 * frac).toInt()
+            out[i] = value.toShort()
+        }
+        return out
     }
 
     private suspend fun drainTunPackets(interfaceFd: ParcelFileDescriptor) {
@@ -1423,19 +1858,29 @@ class XMPPBrokerService : VpnService() {
         if (toJid.isEmpty() || body.isEmpty()) return
 
         val fromJid = stanza.from?.trim().takeUnless { it.isNullOrEmpty() } ?: session.boundJid
+        sendMessageToJid(fromJid, toJid, body, excludeSessionId = session.sessionId)
+    }
+
+    private suspend fun sendMessageToJid(
+        fromJid: String,
+        toJid: String,
+        body: String,
+        excludeSessionId: String? = null
+    ): Boolean {
         val targetBare = bareJid(toJid)
         val targets = getEstablishedSessionsSnapshot().filter {
-            it.sessionId != session.sessionId &&
+            (excludeSessionId == null || it.sessionId != excludeSessionId) &&
                 (it.boundJid.equals(toJid, ignoreCase = true) || bareJid(it.boundJid) == targetBare)
         }
-
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) return false
 
         val xml =
             "<message from='${XmlUtils.escapeAttribute(fromJid)}' to='${XmlUtils.escapeAttribute(toJid)}' type='chat'><body>${XmlUtils.escapeText(body)}</body></message>"
+        var sentAny = false
         targets.forEach { target ->
-            sendRaw(target, xml)
+            if (sendRaw(target, xml)) sentAny = true
         }
+        return sentAny
     }
 
     private fun handleMessageAudioPipeline(session: ClientSession, stanza: ParsedStanza.Message) {
@@ -1496,7 +1941,7 @@ class XMPPBrokerService : VpnService() {
     }
 
     private fun playNextEncryptedAudioLocked() {
-        val next = playbackQueue.remove()
+        val next = playbackQueue.poll()
         if (next == null) {
             isPlayingEncryptedAudio = false
             return

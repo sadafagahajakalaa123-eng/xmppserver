@@ -31,6 +31,12 @@ class AudioMessageModule(
         val timestamp: Long = System.currentTimeMillis()
     )
 
+    data class DecodedAudioMessage(
+        val sender: String,
+        val receiver: String,
+        val body: String
+    )
+
     private data class AudioPayload(
         val sender: String,
         val receiver: String,
@@ -105,6 +111,15 @@ class AudioMessageModule(
         val cipherText = toneSynthesizer.decodeCipherFromWav(File(entity.audioPath)) ?: return null
         val payload = crypto.decrypt(cipherText) ?: return null
         return parsePayload(payload)?.body ?: payload
+    }
+
+    suspend fun decodeMessageFromWav(file: File): DecodedAudioMessage? {
+        val payload = decodePayloadFromAudio(file) ?: return null
+        return DecodedAudioMessage(
+            sender = payload.sender,
+            receiver = payload.receiver,
+            body = payload.body
+        )
     }
 
     suspend fun getMessageById(messageId: String): AudioMessageEntity? =

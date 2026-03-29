@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.text.InputType
+import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
@@ -44,16 +45,19 @@ class MainActivity : AppCompatActivity() {
     private var isBound = false
     private var collectorsJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
+    private var pendingDecodeUri: Uri? = null
 
     private lateinit var statusText: TextView
     private lateinit var serverToggleButton: Button
     private lateinit var manageAccountsButton: Button
+    private lateinit var micToggleButton: Button
     private lateinit var audioListContainer: LinearLayout
     private lateinit var decryptedText: TextView
     private lateinit var targetJidInput: EditText
     private lateinit var bodyInput: EditText
     private lateinit var sendButton: Button
     private lateinit var sendFileButton: Button
+    private lateinit var decodeAudioFileButton: Button
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -85,6 +89,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    private val audioDecodePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            uri ?: return@registerForActivityResult
+            val service = brokerService
+            if (!isBound || service == null) {
+                pendingDecodeUri = uri
+                toast("Service connecting, will decode...")
+                startAndBindService()
+                return@registerForActivityResult
+            }
+            decodeAudioFromUri(service, uri)
+        }
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
@@ -105,6 +121,12 @@ class MainActivity : AppCompatActivity() {
             brokerService = binder.getService()
             isBound = true
             startCollectors(brokerService!!)
+            micToggleButton.isEnabled = true
+            decodeAudioFileButton.isEnabled = true
+            pendingDecodeUri?.let { uri ->
+                pendingDecodeUri = null
+                decodeAudioFromUri(brokerService!!, uri)
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -115,6 +137,9 @@ class MainActivity : AppCompatActivity() {
             serverToggleButton.text = "Start Server"
             sendButton.isEnabled = false
             sendFileButton.isEnabled = false
+            decodeAudioFileButton.isEnabled = false
+            micToggleButton.isEnabled = false
+            micToggleButton.text = "Start Mic Capture"
             clearAudioList()
         }
     }
@@ -123,6 +148,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
         ensureMediaReadPermission()
+        ensureRecordAudioPermission()
 
         serverToggleButton.setOnClickListener {
             val service = brokerService
@@ -141,6 +167,26 @@ class MainActivity : AppCompatActivity() {
 
         manageAccountsButton.setOnClickListener {
             startActivity(Intent(this, AccountManagerActivity::class.java))
+        }
+
+        micToggleButton.setOnClickListener {
+            val service = brokerService
+            if (!isBound || service == null) {
+                toast("Service not connected yet")
+                return@setOnClickListener
+            }
+            if (service.isMicCapturing.value) {
+                service.stopMicCapture()
+            } else {
+                if (!hasRecordAudioPermission()) {
+                    ensureRecordAudioPermission()
+                    return@setOnClickListener
+                }
+                val ok = service.startMicCapture()
+                if (!ok) {
+                    toast("Mic capture failed")
+                }
+            }
         }
 
         sendButton.setOnClickListener {
@@ -170,6 +216,10 @@ class MainActivity : AppCompatActivity() {
 
         sendFileButton.setOnClickListener {
             filePickerLauncher.launch(arrayOf("*/*"))
+        }
+
+        decodeAudioFileButton.setOnClickListener {
+            audioDecodePickerLauncher.launch(arrayOf("audio/*", "*/*"))
         }
     }
 
@@ -216,6 +266,11 @@ class MainActivity : AppCompatActivity() {
             launch {
                 service.isVpnRunning.collectLatest {
                     updateCombinedToggleButton(service)
+                }
+            }
+            launch {
+                service.isMicCapturing.collectLatest { capturing ->
+                    micToggleButton.text = if (capturing) "Stop Mic Capture" else "Start Mic Capture"
                 }
             }
             launch {
@@ -358,6 +413,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun decodeAudioFromUri(service: XMPPBrokerService, uri: Uri) {
+        lifecycleScope.launch {
+            try {
+                val path = getPathFromUri(uri) ?: run {
+                    toast("Could not access file")
+                    return@launch
+                }
+                Log.i("MainActivity", "Decode audio file picked path=$path")
+                val ok = withContext(Dispatchers.IO) {
+                    service.processEncryptedAudioFile(path)
+                }
+                if (ok) toast("Audio decoded and sent") else toast("Decode failed or no client connected")
+            } catch (e: Exception) {
+                toast("Error: ${e.message}")
+            }
+        }
+    }
+
     private fun releaseMediaPlayer() {
         try {
             mediaPlayer?.stop()
@@ -395,6 +468,11 @@ class MainActivity : AppCompatActivity() {
 
         manageAccountsButton = Button(this).apply {
             text = "Manage Accounts"
+        }
+
+        micToggleButton = Button(this).apply {
+            text = "Start Mic Capture"
+            isEnabled = false
         }
 
         val audioTitle = TextView(this).apply {
@@ -439,6 +517,11 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
         }
 
+        decodeAudioFileButton = Button(this).apply {
+            text = "Decode audio file"
+            isEnabled = false
+        }
+
         decryptedText = TextView(this).apply {
             text = "Decrypted Text:"
             setPadding(0, this@MainActivity.dp(10), 0, 0)
@@ -447,6 +530,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(statusText, fullWidthWrapParams())
         root.addView(serverToggleButton, fullWidthWrapParams(8))
         root.addView(manageAccountsButton, fullWidthWrapParams(8))
+        root.addView(micToggleButton, fullWidthWrapParams(8))
         root.addView(audioTitle, fullWidthWrapParams(8))
         root.addView(
             audioScroll,
@@ -460,6 +544,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(bodyInput, fullWidthWrapParams(8))
         root.addView(sendButton, fullWidthWrapParams(8))
         root.addView(sendFileButton, fullWidthWrapParams(8))
+        root.addView(decodeAudioFileButton, fullWidthWrapParams(8))
         root.addView(decryptedText, fullWidthWrapParams(8))
 
         return root
@@ -509,6 +594,17 @@ class MainActivity : AppCompatActivity() {
         }
         if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(permission), 7001)
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureRecordAudioPermission() {
+        if (!hasRecordAudioPermission()) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 7002)
         }
     }
 

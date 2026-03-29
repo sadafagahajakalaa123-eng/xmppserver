@@ -22,6 +22,13 @@ class EncryptedToneAudioSynthesizer {
         private const val PREAMBLE_GAP_MS = 14
         private const val END_HZ = 300
         private const val END_MS = 36
+        private const val PREAMBLE_TOLERANCE_HZ = 160
+        private const val NIBBLE_TOLERANCE_HZ = 160
+        private const val END_TOLERANCE_HZ = 160
+        private const val PREAMBLE_SCAN_STEP_MS = 5
+        private const val JITTER_MS = 8
+        private const val JITTER_STEP_MS = 2
+        private const val NORMALIZE_TARGET = 0.6
     }
 
     private val nibbleFreq = intArrayOf(
@@ -70,7 +77,7 @@ class EncryptedToneAudioSynthesizer {
         if (!audioFile.exists() || !audioFile.isFile) return null
         return withContext(Dispatchers.IO) {
             val parsed = parseWavPcm16Mono(audioFile) ?: return@withContext null
-            val samples = parsed.samples
+            val samples = preprocessSamples(parsed.samples)
             val sampleRate = parsed.sampleRate
 
             val toneSamples = msToSamples(TONE_MS, sampleRate)
@@ -80,26 +87,46 @@ class EncryptedToneAudioSynthesizer {
 
             if (samples.size <= preambleSamples + toneSamples) return@withContext null
 
-            val candidateFreqs = nibbleFreq + intArrayOf(END_HZ)
+            val candidateFreqs =
+                nibbleFreq + intArrayOf(END_HZ, PREAMBLE_LOW_HZ, PREAMBLE_HIGH_HZ)
             val out = ByteArrayOutputStream()
-            var cursor = preambleSamples
+            val preambleEnd = findPreambleEnd(samples, sampleRate, candidateFreqs) ?: preambleSamples
+            var cursor = preambleEnd
+            val jitterSamples = msToSamples(JITTER_MS, sampleRate)
+            val jitterStep = msToSamples(JITTER_STEP_MS, sampleRate).coerceAtLeast(1)
 
             while (cursor + toneSamples <= samples.size) {
-                val highFreq = dominantFrequency(samples, cursor, toneSamples, sampleRate, candidateFreqs)
-                if (isEndMarker(highFreq)) break
+                val high = dominantFrequencyWithJitter(
+                    samples,
+                    cursor,
+                    toneSamples,
+                    sampleRate,
+                    candidateFreqs,
+                    jitterSamples,
+                    jitterStep
+                ) ?: break
+                if (isEndMarker(high.freq)) break
                 cursor += toneSamples
 
                 if (cursor + gapSamples > samples.size) break
                 cursor += gapSamples
                 if (cursor + toneSamples > samples.size) break
 
-                val lowFreq = dominantFrequency(samples, cursor, toneSamples, sampleRate, candidateFreqs)
-                if (isEndMarker(lowFreq)) break
+                val low = dominantFrequencyWithJitter(
+                    samples,
+                    cursor,
+                    toneSamples,
+                    sampleRate,
+                    candidateFreqs,
+                    jitterSamples,
+                    jitterStep
+                ) ?: break
+                if (isEndMarker(low.freq)) break
                 cursor += toneSamples
                 if (cursor + gapSamples <= samples.size) cursor += gapSamples
 
-                val highNibble = nibbleIndexForFrequency(highFreq) ?: break
-                val lowNibble = nibbleIndexForFrequency(lowFreq) ?: break
+                val highNibble = nibbleIndexForFrequency(high.freq) ?: break
+                val lowNibble = nibbleIndexForFrequency(low.freq) ?: break
                 out.write((highNibble shl 4) or lowNibble)
             }
 
@@ -114,7 +141,7 @@ class EncryptedToneAudioSynthesizer {
     fun shutdownNow() = Unit
 
     private fun isEndMarker(freq: Int): Boolean {
-        return abs(freq - END_HZ) <= 70
+        return abs(freq - END_HZ) <= END_TOLERANCE_HZ
     }
 
     private fun nibbleIndexForFrequency(freq: Int): Int? {
@@ -127,7 +154,7 @@ class EncryptedToneAudioSynthesizer {
                 index = i
             }
         }
-        return if (index >= 0 && minDiff <= 70) index else null
+        return if (index >= 0 && minDiff <= NIBBLE_TOLERANCE_HZ) index else null
     }
 
     private fun dominantFrequency(
@@ -149,6 +176,38 @@ class EncryptedToneAudioSynthesizer {
         return bestFreq
     }
 
+    private data class FreqPower(val freq: Int, val power: Double)
+
+    private fun dominantFrequencyWithJitter(
+        samples: ShortArray,
+        center: Int,
+        length: Int,
+        sampleRate: Int,
+        candidates: IntArray,
+        jitterSamples: Int,
+        step: Int
+    ): FreqPower? {
+        var bestFreq = candidates.first()
+        var bestPower = Double.NEGATIVE_INFINITY
+        var found = false
+        var offset = -jitterSamples
+        while (offset <= jitterSamples) {
+            val start = (center + offset).coerceAtLeast(0)
+            if (start + length <= samples.size) {
+                for (freq in candidates) {
+                    val p = goertzelPower(samples, start, length, sampleRate, freq)
+                    if (p > bestPower) {
+                        bestPower = p
+                        bestFreq = freq
+                        found = true
+                    }
+                }
+            }
+            offset += step
+        }
+        return if (found) FreqPower(bestFreq, bestPower) else null
+    }
+
     private fun goertzelPower(
         samples: ShortArray,
         start: Int,
@@ -168,6 +227,61 @@ class EncryptedToneAudioSynthesizer {
             sPrev = s
         }
         return sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2
+    }
+
+    private fun preprocessSamples(input: ShortArray): ShortArray {
+        if (input.isEmpty()) return input
+        var sum = 0L
+        for (s in input) {
+            sum += s.toLong()
+        }
+        val mean = (sum / input.size).toInt()
+        var maxAbs = 0
+        val centered = ShortArray(input.size)
+        for (i in input.indices) {
+            val v = input[i].toInt() - mean
+            val absV = abs(v)
+            if (absV > maxAbs) maxAbs = absV
+            centered[i] = v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+        if (maxAbs == 0) return centered
+        val target = (Short.MAX_VALUE * NORMALIZE_TARGET).toInt()
+        val scale = target.toDouble() / maxAbs.toDouble()
+        for (i in centered.indices) {
+            val v = (centered[i].toInt() * scale).toInt()
+            centered[i] = v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+        return centered
+    }
+
+    private fun findPreambleEnd(
+        samples: ShortArray,
+        sampleRate: Int,
+        candidates: IntArray
+    ): Int? {
+        val toneSamples = msToSamples(PREAMBLE_TONE_MS, sampleRate)
+        val gapSamples = msToSamples(PREAMBLE_GAP_MS, sampleRate)
+        val window = toneSamples * 2 + gapSamples
+        val step = msToSamples(PREAMBLE_SCAN_STEP_MS, sampleRate).coerceAtLeast(1)
+
+        var start = 0
+        while (start + window <= samples.size) {
+            val f1 = dominantFrequency(samples, start, toneSamples, sampleRate, candidates)
+            if (abs(f1 - PREAMBLE_LOW_HZ) <= PREAMBLE_TOLERANCE_HZ) {
+                val f2 = dominantFrequency(
+                    samples,
+                    start + toneSamples,
+                    toneSamples,
+                    sampleRate,
+                    candidates
+                )
+                if (abs(f2 - PREAMBLE_HIGH_HZ) <= PREAMBLE_TOLERANCE_HZ) {
+                    return start + window
+                }
+            }
+            start += step
+        }
+        return null
     }
 
     private data class ParsedWav(
