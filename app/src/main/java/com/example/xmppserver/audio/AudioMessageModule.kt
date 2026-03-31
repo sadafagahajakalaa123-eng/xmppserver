@@ -122,6 +122,15 @@ class AudioMessageModule(
         )
     }
 
+    suspend fun decodeCipherText(cipherText: String): DecodedAudioMessage? {
+        val payload = decodePayloadFromCipherText(cipherText) ?: return null
+        return DecodedAudioMessage(
+            sender = payload.sender,
+            receiver = payload.receiver,
+            body = payload.body
+        )
+    }
+
     suspend fun getMessageById(messageId: String): AudioMessageEntity? =
         findMessageById(messageId)
 
@@ -259,6 +268,10 @@ class AudioMessageModule(
 
     private suspend fun decodePayloadFromAudio(file: File): AudioPayload? {
         val cipherText = toneSynthesizer.decodeCipherFromWav(file) ?: return null
+        return decodePayloadFromCipherText(cipherText)
+    }
+
+    private fun decodePayloadFromCipherText(cipherText: String): AudioPayload? {
         val payload = crypto.decrypt(cipherText) ?: return null
         return parsePayload(payload)
     }
@@ -341,7 +354,7 @@ class AudioMessageModule(
     }
 
     companion object {
-        private const val CODEC_ID = "tone-fsk-v1"
+        private const val CODEC_ID = "aux-mfsk-v2"
         private const val DEFAULT_JID = "unknown@localhost"
         private val AUDIO_FILE_REGEX = Regex("^([A-Za-z]+)_(\\d+)_([0-9a-fA-F-]+)\\.wav$")
     }

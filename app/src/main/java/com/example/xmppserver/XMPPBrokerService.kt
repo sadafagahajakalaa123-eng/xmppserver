@@ -24,6 +24,7 @@ import androidx.annotation.RequiresPermission
 import androidx.core.app.NotificationCompat
 import com.example.xmppserver.audio.AudioMessageEntity
 import com.example.xmppserver.audio.AudioMessageModule
+import com.example.xmppserver.audio.AudioSignalDecoder
 import com.example.xmppserver.data.AccountStore
 import com.example.xmppserver.xmpp.ParsedStanza
 import com.example.xmppserver.xmpp.XmppConstants
@@ -83,11 +84,7 @@ class XMPPBrokerService : VpnService() {
         private const val CHANNEL_ID = "xmpp_broker_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TLS_KEYSTORE_ASSET_PATH = "tls/server_keystore.p12"
-        private const val MIC_SAMPLE_RATE = 16_000
-        private const val MIC_SILENCE_RMS = 900
-        private const val MIC_SILENCE_MS = 800
-        private const val MIC_MIN_SEGMENT_MS = 300
-        private const val MIC_MAX_SEGMENT_MS = 12_000
+        private const val MIC_SAMPLE_RATE = AudioSignalDecoder.DEFAULT_SAMPLE_RATE
 
     }
     private val binder = LocalBinder()
@@ -534,23 +531,8 @@ class XMPPBrokerService : VpnService() {
             micStopRequested = false
         }
 
-        val minBuffer = AudioRecord.getMinBufferSize(
-            MIC_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuffer <= 0) {
-            _status.value = "Mic init failed: invalid buffer size"
-            return false
-        }
-
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            MIC_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuffer
-        )
+        val signalDecoder = AudioSignalDecoder()
+        val recorder = signalDecoder.createAudioRecord()
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             _status.value = "Mic init failed"
@@ -561,73 +543,29 @@ class XMPPBrokerService : VpnService() {
             micRecorder = recorder
         }
         _isMicCapturing.value = true
-        _status.value = "Mic capture started"
+        _status.value = "Mic capture started (${MIC_SAMPLE_RATE} Hz, UNPROCESSED)"
 
-        recorder.startRecording()
         micJob = serviceScope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(minBuffer)
-            val pcmOut = ByteArrayOutputStream()
-            val bytesPerMs = (MIC_SAMPLE_RATE * 2) / 1000
-            val minSegmentBytes = MIC_MIN_SEGMENT_MS * bytesPerMs
-            val maxSegmentBytes = MIC_MAX_SEGMENT_MS * bytesPerMs
-            var inSegment = false
-            var silentMs = 0
-            var segmentBytes = 0
             try {
-                while (currentCoroutineContext().isActive && !micStopRequested) {
-                    val read = recorder.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        val isSilent = isSilentPcm(buffer, read)
-                       
-                        if (!inSegment) {
-                            if (!isSilent) {
-                                inSegment = true
-                                silentMs = 0
-                                segmentBytes = 0
-                                pcmOut.reset()
-                               
-                                pcmOut.write(buffer, 0, read)
-                                segmentBytes += read
-                            }
-                        } else {
-                            pcmOut.write(buffer, 0, read)
-                            segmentBytes += read
-                            val readMs = if (bytesPerMs > 0) read / bytesPerMs else 0
-                            silentMs = if (isSilent) silentMs + readMs else 0
-                            if (silentMs >= MIC_SILENCE_MS || segmentBytes >= maxSegmentBytes) {
-                                if (segmentBytes >= minSegmentBytes) {
-                                    val wavFile = File(cacheDir, "mic_capture_${System.currentTimeMillis()}.wav")
-                                    writeWavFile(wavFile, pcmOut.toByteArray(), MIC_SAMPLE_RATE)
-                                    handleDecodedMicWav(wavFile)
-                                    runCatching { wavFile.delete() }
-                                }
-                                inSegment = false
-                                silentMs = 0
-                                segmentBytes = 0
-                            }
+                signalDecoder.listen(
+                    record = recorder,
+                    shouldContinue = { !micStopRequested },
+                    onDecoded = { cipherText ->
+                        val normalized = cipherText.trim()
+                        if (normalized.isNotEmpty()) {
+                            handleDecodedMicCipherText(normalized)
                         }
                     }
-                }
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Mic capture failed", e)
             } finally {
-                try {
-                    recorder.stop()
-                } catch (_: Exception) {
-                }
-                recorder.release()
+                runCatching { recorder.release() }
                 synchronized(micGuard) {
                     micRecorder = null
                 }
                 _isMicCapturing.value = false
                 micStopRequested = false
-            }
-
-            if (inSegment && segmentBytes >= minSegmentBytes) {
-                val wavFile = File(cacheDir, "mic_capture_${System.currentTimeMillis()}.wav")
-                writeWavFile(wavFile, pcmOut.toByteArray(), MIC_SAMPLE_RATE)
-                handleDecodedMicWav(wavFile)
-                runCatching { wavFile.delete() }
             }
         }
         return true
@@ -640,6 +578,16 @@ class XMPPBrokerService : VpnService() {
         _status.value = "Mic capture stopping..."
     }
 
+    private suspend fun handleDecodedMicCipherText(cipherText: String) {
+        val decoded = audioMessageModule.decodeCipherText(cipherText)
+        if (decoded == null) {
+            _status.value = "Mic decode failed"
+            Log.w(TAG, "Mic decode failed: CRC/cipher validation failed")
+            return
+        }
+        handleDecodedMicMessage(decoded)
+    }
+
     private suspend fun handleDecodedMicWav(file: File) {
         val decoded = audioMessageModule.decodeMessageFromWav(file)
         if (decoded == null) {
@@ -647,6 +595,10 @@ class XMPPBrokerService : VpnService() {
             Log.w(TAG, "Mic decode failed: invalid payload")
             return
         }
+        handleDecodedMicMessage(decoded)
+    }
+
+    private suspend fun handleDecodedMicMessage(decoded: AudioMessageModule.DecodedAudioMessage) {
         val sender = decoded.sender.trim()
         val receiver = decoded.receiver.trim()
         val body = decoded.body.trim()
@@ -702,26 +654,6 @@ class XMPPBrokerService : VpnService() {
         out.write(value.toInt() and 0xFF)
         out.write((value.toInt() ushr 8) and 0xFF)
     }
-
-    private fun isSilentPcm(buffer: ByteArray, length: Int): Boolean {
-        if (length < 2) return true
-        var sum = 0L
-        var count = 0
-        var i = 0
-        while (i + 1 < length) {
-            val sample = (buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)
-            val signed = sample.toShort().toInt()
-            sum += (signed * signed).toLong()
-            count++
-            i += 2
-        }
-        if (count == 0) return true
-        val avgPower = sum / count
-        val threshold = MIC_SILENCE_RMS.toLong() * MIC_SILENCE_RMS.toLong()
-        return avgPower < threshold
-    }
-
-    
 
     private fun decodeAudioFileToPcm16Mono(file: File): ByteArray? {
         val extractor = MediaExtractor()

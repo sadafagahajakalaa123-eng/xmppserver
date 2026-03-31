@@ -1,0 +1,553 @@
+package com.example.xmppserver.audio
+
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import java.io.ByteArrayOutputStream
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+class AudioSignalDecoder(
+    private val sampleRate: Int = AudioSignalProtocol.SAMPLE_RATE
+) {
+
+    companion object {
+        const val DEFAULT_SAMPLE_RATE: Int = AudioSignalProtocol.SAMPLE_RATE
+        private const val MIN_SIGNAL_ENERGY = 1e-7
+        private const val WAKE_THRESHOLD = 0.16
+        private const val EOT_THRESHOLD = 0.14
+        private const val SYMBOL_THRESHOLD = 0.10
+        private const val SYMBOL_SEPARATION_RATIO = 1.12
+        private const val SYNC_THRESHOLD = 0.28
+    }
+
+    private enum class State {
+        SEARCH_WAKE,
+        SEARCH_SYNC,
+        READ_FRAME,
+        WAIT_EOT
+    }
+
+    private data class SymbolDetection(
+        val value: Int,
+        val nextCursor: Int
+    )
+
+    private val wakeSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
+    private val syncSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
+    private val symbolSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYMBOL_MS, sampleRate)
+    private val eotSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.EOT_MS, sampleRate)
+    private val searchHopSamples = (symbolSamples / 4).coerceAtLeast(1)
+    private val jitterSamples = (symbolSamples / 5).coerceAtLeast(1)
+    private val jitterStepSamples = (sampleRate / 1000).coerceAtLeast(1)
+    private val syncReference = buildSyncReference()
+    private val syncReferenceEnergy = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
+
+    private var state = State.SEARCH_WAKE
+    private val sampleBuffer = SlidingFloatBuffer()
+    private val bandPassFilter = BandPassFilter(sampleRate)
+    private val frameBytes = ByteArrayOutputStream()
+    private var cursor = 0
+    private var syncSearchLimit = 0
+    private var footerSearchLimit = 0
+    private var expectedFrameBytes = -1
+    private var pendingText: String? = null
+
+    val recommendedReadSizeSamples: Int = (symbolSamples * 8).coerceAtLeast(wakeSamples / 2)
+
+    fun reset() {
+        state = State.SEARCH_WAKE
+        cursor = 0
+        syncSearchLimit = 0
+        footerSearchLimit = 0
+        expectedFrameBytes = -1
+        pendingText = null
+        frameBytes.reset()
+        sampleBuffer.clear()
+        bandPassFilter.reset()
+    }
+
+    fun createAudioRecord(): AudioRecord {
+        val minBufferBytes = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(recommendedReadSizeSamples * 2)
+
+        val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            MediaRecorder.AudioSource.UNPROCESSED
+        } else {
+            MediaRecorder.AudioSource.MIC
+        }
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val builder = AudioRecord.Builder()
+                .setAudioSource(source)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBufferBytes)
+            builder.build()
+        } else {
+            AudioRecord(
+                source,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBufferBytes
+            )
+        }
+    }
+
+    suspend fun listen(
+        record: AudioRecord,
+        shouldContinue: () -> Boolean = { true },
+        onDecoded: suspend (String) -> Unit
+    ) {
+        val buffer = ShortArray(recommendedReadSizeSamples)
+        record.startRecording()
+        try {
+            while (currentCoroutineContext().isActive && shouldContinue()) {
+                val read = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                } else {
+                    record.read(buffer, 0, buffer.size)
+                }
+                if (read > 0) {
+                    val decodedFrames = offerPcm16(buffer, read)
+                    for (decoded in decodedFrames) {
+                        onDecoded(decoded)
+                    }
+                }
+            }
+        } finally {
+            runCatching { record.stop() }
+        }
+    }
+
+    fun decodePcm16Mono(samples: ShortArray, inputSampleRate: Int = sampleRate): String? {
+        reset()
+        val prepared = if (inputSampleRate == sampleRate) {
+            samples
+        } else {
+            resampleLinear(samples, inputSampleRate, sampleRate)
+        }
+        return offerPcm16(prepared, prepared.size).firstOrNull()
+    }
+
+    fun offerPcm16(samples: ShortArray, count: Int = samples.size): List<String> {
+        val boundedCount = count.coerceIn(0, samples.size)
+        for (index in 0 until boundedCount) {
+            val normalised = samples[index] / Short.MAX_VALUE.toFloat()
+            sampleBuffer.append(bandPassFilter.process(normalised))
+        }
+        return processAvailableFrames()
+    }
+
+    private fun processAvailableFrames(): List<String> {
+        val results = mutableListOf<String>()
+        var progressed: Boolean
+        do {
+            progressed = when (state) {
+                State.SEARCH_WAKE -> searchWakeTone()
+                State.SEARCH_SYNC -> searchSyncWord()
+                State.READ_FRAME -> readFrameBytes()
+                State.WAIT_EOT -> searchEndOfTransmission(results)
+            }
+        } while (progressed)
+        trimBuffer()
+        return results
+    }
+
+    private fun searchWakeTone(): Boolean {
+        val startCursor = cursor
+        while (cursor + wakeSamples <= sampleBuffer.size) {
+            val energy = windowEnergy(cursor, wakeSamples)
+            val score = goertzelNormalisedScore(cursor, wakeSamples, AudioSignalProtocol.WAKE_FREQ_HZ)
+            if (energy >= MIN_SIGNAL_ENERGY && score >= WAKE_THRESHOLD) {
+                syncSearchLimit = cursor + wakeSamples + syncSamples * 3
+                cursor += wakeSamples
+                state = State.SEARCH_SYNC
+                return true
+            }
+            cursor += searchHopSamples
+        }
+        return cursor != startCursor
+    }
+
+    private fun searchSyncWord(): Boolean {
+        val startCursor = cursor
+        while (cursor + syncSamples <= sampleBuffer.size && cursor <= syncSearchLimit) {
+            val correlation = chirpCorrelation(cursor)
+            if (correlation >= SYNC_THRESHOLD) {
+                cursor += syncSamples
+                frameBytes.reset()
+                expectedFrameBytes = -1
+                pendingText = null
+                state = State.READ_FRAME
+                return true
+            }
+            cursor += searchHopSamples
+        }
+        if (cursor > syncSearchLimit) {
+            resetForNextSearch((cursor - syncSamples).coerceAtLeast(0))
+            return true
+        }
+        return cursor != startCursor
+    }
+
+    private fun readFrameBytes(): Boolean {
+        val startCursor = cursor
+        while (cursor + symbolSamples * 2 <= sampleBuffer.size) {
+            val byteValue = decodeNextByte() ?: run {
+                resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                return true
+            }
+            frameBytes.write(byteValue)
+            val currentFrame = frameBytes.toByteArray()
+            when (currentFrame.size) {
+                1 -> if ((currentFrame[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) {
+                    resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                    return true
+                }
+
+                2 -> if ((currentFrame[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) {
+                    resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                    return true
+                }
+
+                3 -> if ((currentFrame[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) {
+                    resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                    return true
+                }
+
+                AudioSignalProtocol.FRAME_HEADER_SIZE -> {
+                    val payloadLength = ((currentFrame[3].toInt() and 0xFF) shl 8) or
+                        (currentFrame[4].toInt() and 0xFF)
+                    if (payloadLength <= 0 || payloadLength > AudioSignalProtocol.MAX_PAYLOAD_BYTES) {
+                        resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                        return true
+                    }
+                    expectedFrameBytes = AudioSignalProtocol.FRAME_HEADER_SIZE +
+                        payloadLength +
+                        AudioSignalProtocol.FRAME_CRC_SIZE
+                }
+            }
+
+            if (expectedFrameBytes > 0 && currentFrame.size >= expectedFrameBytes) {
+                val payload = AudioSignalProtocol.validateFrame(currentFrame.copyOf(expectedFrameBytes))
+                    ?: run {
+                        resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                        return true
+                    }
+                pendingText = payload.toString(Charsets.UTF_8)
+                footerSearchLimit = cursor + eotSamples + symbolSamples * 2
+                state = State.WAIT_EOT
+                return true
+            }
+        }
+        return cursor != startCursor
+    }
+
+    private fun searchEndOfTransmission(results: MutableList<String>): Boolean {
+        val message = pendingText ?: run {
+            resetForNextSearch(cursor)
+            return true
+        }
+        val startCursor = cursor
+        while (cursor + eotSamples <= sampleBuffer.size && cursor <= footerSearchLimit) {
+            val energy = windowEnergy(cursor, eotSamples)
+            val score = goertzelNormalisedScore(cursor, eotSamples, AudioSignalProtocol.EOT_FREQ_HZ)
+            if (energy >= MIN_SIGNAL_ENERGY && score >= EOT_THRESHOLD) {
+                results += message
+                resetForNextSearch(cursor + eotSamples)
+                return true
+            }
+            cursor += searchHopSamples
+        }
+        if (cursor > footerSearchLimit) {
+            results += message
+            resetForNextSearch(cursor)
+            return true
+        }
+        return cursor != startCursor
+    }
+
+    private fun decodeNextByte(): Int? {
+        val first = decodeNibbleAt(cursor) ?: return null
+        val second = decodeNibbleAt(first.nextCursor) ?: return null
+        cursor = second.nextCursor
+        return (first.value shl AudioSignalProtocol.BITS_PER_SYMBOL) or second.value
+    }
+
+    private fun decodeNibbleAt(expectedCursor: Int): SymbolDetection? {
+        var bestValue = -1
+        var bestScore = Double.NEGATIVE_INFINITY
+        var bestSecond = Double.NEGATIVE_INFINITY
+        var bestNextCursor = expectedCursor + symbolSamples
+
+        var offset = -jitterSamples
+        while (offset <= jitterSamples) {
+            val start = expectedCursor + offset
+            if (start >= 0 && start + symbolSamples <= sampleBuffer.size) {
+                val energy = windowEnergy(start, symbolSamples)
+                if (energy >= MIN_SIGNAL_ENERGY) {
+                    var localBest = Double.NEGATIVE_INFINITY
+                    var localSecond = Double.NEGATIVE_INFINITY
+                    var localBestIndex = -1
+                    AudioSignalProtocol.SYMBOL_FREQS_HZ.forEachIndexed { index, frequency ->
+                        val score = goertzelNormalisedScore(start, symbolSamples, frequency)
+                        if (score > localBest) {
+                            localSecond = localBest
+                            localBest = score
+                            localBestIndex = index
+                        } else if (score > localSecond) {
+                            localSecond = score
+                        }
+                    }
+
+                    if (localBest > bestScore) {
+                        bestScore = localBest
+                        bestSecond = localSecond
+                        bestValue = localBestIndex
+                        bestNextCursor = start + symbolSamples
+                    }
+                }
+            }
+            offset += jitterStepSamples
+        }
+
+        if (bestValue < 0 || bestScore < SYMBOL_THRESHOLD) return null
+        val second = if (bestSecond.isFinite()) bestSecond else 0.0
+        val ratio = bestScore / (second + 1e-9)
+        if (ratio < SYMBOL_SEPARATION_RATIO) return null
+        return SymbolDetection(bestValue, bestNextCursor)
+    }
+
+    private fun chirpCorrelation(start: Int): Double {
+        var dot = 0.0
+        var energy = 0.0
+        for (i in 0 until syncSamples) {
+            val sample = sampleBuffer[start + i].toDouble()
+            val reference = syncReference[i]
+            dot += sample * reference
+            energy += sample * sample
+        }
+        if (energy < MIN_SIGNAL_ENERGY) return 0.0
+        return dot / sqrt(energy * syncReferenceEnergy)
+    }
+
+    private fun goertzelNormalisedScore(start: Int, length: Int, targetHz: Double): Double {
+        val energy = windowEnergy(start, length)
+        if (energy < MIN_SIGNAL_ENERGY) return 0.0
+        val omega = (2.0 * PI * targetHz) / sampleRate.toDouble()
+        val coeff = 2.0 * cos(omega)
+        var sPrev = 0.0
+        var sPrev2 = 0.0
+        val end = (start + length).coerceAtMost(sampleBuffer.size)
+        for (i in start until end) {
+            val value = sampleBuffer[i].toDouble()
+            val s = value + coeff * sPrev - sPrev2
+            sPrev2 = sPrev
+            sPrev = s
+        }
+        val power = sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2
+        return power / (energy * length.toDouble() + 1e-12)
+    }
+
+    private fun windowEnergy(start: Int, length: Int): Double {
+        var energy = 0.0
+        val end = (start + length).coerceAtMost(sampleBuffer.size)
+        for (i in start until end) {
+            val value = sampleBuffer[i].toDouble()
+            energy += value * value
+        }
+        return energy
+    }
+
+    private fun buildSyncReference(): DoubleArray {
+        val reference = DoubleArray(syncSamples)
+        val durationSeconds = syncSamples / sampleRate.toDouble()
+        val sweepRate = (AudioSignalProtocol.SYNC_END_HZ - AudioSignalProtocol.SYNC_START_HZ) /
+            durationSeconds.coerceAtLeast(1e-6)
+        for (i in reference.indices) {
+            val t = i / sampleRate.toDouble()
+            val phase = 2.0 * PI * (
+                AudioSignalProtocol.SYNC_START_HZ * t +
+                    0.5 * sweepRate * t * t
+                )
+            val envelope = 0.5 - 0.5 * cos((2.0 * PI * i) / (reference.size - 1).coerceAtLeast(1))
+            reference[i] = sin(phase) * envelope
+        }
+        return reference
+    }
+
+    private fun trimBuffer() {
+        val retainSamples = maxOf(wakeSamples, syncSamples * 3, symbolSamples * 8, eotSamples * 2)
+        val dropSamples = (cursor - retainSamples).coerceAtLeast(0)
+        if (dropSamples <= 0) return
+        sampleBuffer.discardPrefix(dropSamples)
+        cursor -= dropSamples
+        syncSearchLimit = (syncSearchLimit - dropSamples).coerceAtLeast(0)
+        footerSearchLimit = (footerSearchLimit - dropSamples).coerceAtLeast(0)
+    }
+
+    private fun resetForNextSearch(nextCursor: Int) {
+        state = State.SEARCH_WAKE
+        cursor = nextCursor.coerceAtLeast(0)
+        syncSearchLimit = 0
+        footerSearchLimit = 0
+        expectedFrameBytes = -1
+        pendingText = null
+        frameBytes.reset()
+    }
+
+    private fun resampleLinear(samples: ShortArray, srcRate: Int, dstRate: Int): ShortArray {
+        if (srcRate <= 0 || srcRate == dstRate) return samples
+        val outCount = ((samples.size.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
+        val out = ShortArray(outCount)
+        val scale = srcRate.toDouble() / dstRate.toDouble()
+        for (i in 0 until outCount) {
+            val srcPos = i * scale
+            val index = srcPos.toInt().coerceAtMost(samples.lastIndex)
+            val fraction = srcPos - index
+            val s0 = samples[index].toInt()
+            val s1 = samples.getOrElse(index + 1) { samples[index] }.toInt()
+            out[i] = (s0 * (1.0 - fraction) + s1 * fraction).toInt().toShort()
+        }
+        return out
+    }
+}
+
+private class SlidingFloatBuffer(initialCapacity: Int = 16_384) {
+    private var data = FloatArray(initialCapacity)
+    var size: Int = 0
+        private set
+
+    operator fun get(index: Int): Float {
+        return data[index]
+    }
+
+    fun append(value: Float) {
+        ensureCapacity(size + 1)
+        data[size] = value
+        size++
+    }
+
+    fun discardPrefix(count: Int) {
+        if (count <= 0) return
+        if (count >= size) {
+            clear()
+            return
+        }
+        val remaining = size - count
+        System.arraycopy(data, count, data, 0, remaining)
+        size = remaining
+    }
+
+    fun clear() {
+        size = 0
+    }
+
+    private fun ensureCapacity(target: Int) {
+        if (target <= data.size) return
+        var nextSize = data.size
+        while (nextSize < target) {
+            nextSize *= 2
+        }
+        data = data.copyOf(nextSize)
+    }
+}
+
+private class BandPassFilter(sampleRate: Int) {
+    private val highPass1 = BiquadFilter.highPass(sampleRate, AudioSignalProtocol.BANDPASS_LOW_HZ)
+    private val highPass2 = BiquadFilter.highPass(sampleRate, AudioSignalProtocol.BANDPASS_LOW_HZ)
+    private val lowPass1 = BiquadFilter.lowPass(sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
+    private val lowPass2 = BiquadFilter.lowPass(sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
+
+    fun process(input: Float): Float {
+        var value = highPass1.process(input)
+        value = highPass2.process(value)
+        value = lowPass1.process(value)
+        value = lowPass2.process(value)
+        return value
+    }
+
+    fun reset() {
+        highPass1.reset()
+        highPass2.reset()
+        lowPass1.reset()
+        lowPass2.reset()
+    }
+}
+
+private class BiquadFilter(
+    private val b0: Double,
+    private val b1: Double,
+    private val b2: Double,
+    private val a1: Double,
+    private val a2: Double
+) {
+    private var x1 = 0.0
+    private var x2 = 0.0
+    private var y1 = 0.0
+    private var y2 = 0.0
+
+    fun process(input: Float): Float {
+        val x0 = input.toDouble()
+        val y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        return y0.toFloat()
+    }
+
+    fun reset() {
+        x1 = 0.0
+        x2 = 0.0
+        y1 = 0.0
+        y2 = 0.0
+    }
+
+    companion object {
+        private const val BUTTERWORTH_Q = 0.7071067811865476
+
+        fun lowPass(sampleRate: Int, cutoffHz: Double): BiquadFilter {
+            val omega = 2.0 * PI * cutoffHz / sampleRate.toDouble()
+            val sinOmega = sin(omega)
+            val cosOmega = cos(omega)
+            val alpha = sinOmega / (2.0 * BUTTERWORTH_Q)
+            val a0 = 1.0 + alpha
+            val b0 = (1.0 - cosOmega) / 2.0 / a0
+            val b1 = (1.0 - cosOmega) / a0
+            val b2 = (1.0 - cosOmega) / 2.0 / a0
+            val a1 = -2.0 * cosOmega / a0
+            val a2 = (1.0 - alpha) / a0
+            return BiquadFilter(b0, b1, b2, a1, a2)
+        }
+
+        fun highPass(sampleRate: Int, cutoffHz: Double): BiquadFilter {
+            val omega = 2.0 * PI * cutoffHz / sampleRate.toDouble()
+            val sinOmega = sin(omega)
+            val cosOmega = cos(omega)
+            val alpha = sinOmega / (2.0 * BUTTERWORTH_Q)
+            val a0 = 1.0 + alpha
+            val b0 = (1.0 + cosOmega) / 2.0 / a0
+            val b1 = -(1.0 + cosOmega) / a0
+            val b2 = (1.0 + cosOmega) / 2.0 / a0
+            val a1 = -2.0 * cosOmega / a0
+            val a2 = (1.0 - alpha) / a0
+            return BiquadFilter(b0, b1, b2, a1, a2)
+        }
+    }
+}
