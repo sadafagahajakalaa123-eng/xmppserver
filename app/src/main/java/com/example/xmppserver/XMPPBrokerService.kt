@@ -5,7 +5,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -48,6 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.combine
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -85,8 +89,18 @@ class XMPPBrokerService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val TLS_KEYSTORE_ASSET_PATH = "tls/server_keystore.p12"
         private const val MIC_SAMPLE_RATE = AudioSignalDecoder.DEFAULT_SAMPLE_RATE
+        private const val ACTION_STOP_BROKER = "com.example.xmppserver.action.STOP_BROKER"
 
     }
+
+    private data class BrokerNotificationState(
+        val status: String,
+        val isServerRunning: Boolean,
+        val connectedClients: Int,
+        val isMicCapturing: Boolean,
+        val isVpnRunning: Boolean
+    )
+
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val socketGuard = Any()
@@ -138,6 +152,13 @@ class XMPPBrokerService : VpnService() {
     @Volatile
     private var micStopRequested = false
 
+    private val notificationManager by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    }
+
+    @Volatile
+    private var notificationJob: Job? = null
+
     private val _messages = MutableStateFlow<List<InterceptedMessage>>(emptyList())
     val messages: StateFlow<List<InterceptedMessage>> = _messages.asStateFlow()
     private val _audioMessages = MutableStateFlow<List<AudioMessageEntity>>(emptyList())
@@ -162,7 +183,9 @@ class XMPPBrokerService : VpnService() {
         preloadRecentAudioMessages()
         setupSecurityProviders()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Server stopped"))
+        maximizeMediaVolume()
+        startForeground(NOTIFICATION_ID, buildNotification(currentNotificationState()))
+        startNotificationUpdates()
     }
 
     private fun ensureBootstrapAccount() {
@@ -185,7 +208,16 @@ class XMPPBrokerService : VpnService() {
         Security.addProvider(BouncyCastleProvider())
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_BROKER -> {
+                stopMicCapture()
+                stopInternalVpn()
+                stopBrokerServer()
+            }
+        }
+        return START_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? {
         if (intent?.action == SERVICE_INTERFACE) {
@@ -195,6 +227,7 @@ class XMPPBrokerService : VpnService() {
     }
 
     override fun onDestroy() {
+        notificationJob?.cancel()
         stopInternalVpn()
         stopServer()
         audioMessageModule.shutdownNow()
@@ -242,6 +275,7 @@ class XMPPBrokerService : VpnService() {
     }
 
     fun startBrokerServer() {
+        maximizeMediaVolume()
         serviceScope.launch {
             startServer()
         }
@@ -1880,8 +1914,16 @@ class XMPPBrokerService : VpnService() {
         }
         stopEncryptedAudioPlaybackLocked()
         isPlayingEncryptedAudio = true
+        maximizeMediaVolume()
         try {
             playbackPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setVolume(1.0f, 1.0f)
                 this.setDataSource(next)
                 setOnCompletionListener { handleEncryptedAudioComplete() }
                 setOnErrorListener { _, _, _ ->
@@ -2080,31 +2122,131 @@ class XMPPBrokerService : VpnService() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
             "XMPP Broker",
             NotificationManager.IMPORTANCE_LOW
         )
-        manager.createNotificationChannel(channel)
+        channel.description = "Shows broker state and quick controls"
+        channel.setShowBadge(false)
+        notificationManager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(content: String): Notification {
-        val intent = Intent(this, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
+    private fun buildNotification(state: BrokerNotificationState): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
             this,
             0,
-            intent,
+            openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Local XMPP Mini-Server Broker")
-            .setContentText(content)
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, XMPPBrokerService::class.java).apply {
+                action = ACTION_STOP_BROKER
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = if (state.isServerRunning) {
+            "XMPP Broker running"
+        } else {
+            "XMPP Broker stopped"
+        }
+        val summary = buildString {
+            append("Clients: ")
+            append(state.connectedClients)
+            append(" | VPN: ")
+            append(if (state.isVpnRunning) "On" else "Off")
+            append(" | Mic: ")
+            append(if (state.isMicCapturing) "On" else "Off")
+        }
+        val details = buildString {
+            append(state.status)
+            append('\n')
+            append(summary)
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(
+                if (state.isServerRunning) {
+                    R.drawable.ic_stat_server_running
+                } else {
+                    R.drawable.ic_stat_server_stopped
+                }
+            )
+            .setContentTitle(title)
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(details))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(pendingIntent)
-            .build()
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(openPendingIntent)
+
+        if (state.isServerRunning || state.isVpnRunning || state.isMicCapturing) {
+            builder.addAction(
+                R.drawable.ic_action_stop_server,
+                "Stop",
+                stopPendingIntent
+            )
+        }
+
+        return builder.build()
+    }
+
+    private fun startNotificationUpdates() {
+        notificationJob?.cancel()
+        notificationJob = serviceScope.launch {
+            combine(
+                _status,
+                _isServerRunning,
+                _connectedClients,
+                _isMicCapturing,
+                _isVpnRunning
+            ) { status, running, clients, mic, vpn ->
+                BrokerNotificationState(
+                    status = status,
+                    isServerRunning = running,
+                    connectedClients = clients,
+                    isMicCapturing = mic,
+                    isVpnRunning = vpn
+                )
+            }.collect { state ->
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+            }
+        }
+    }
+
+    private fun currentNotificationState(): BrokerNotificationState {
+        return BrokerNotificationState(
+            status = _status.value,
+            isServerRunning = _isServerRunning.value,
+            connectedClients = _connectedClients.value,
+            isMicCapturing = _isMicCapturing.value,
+            isVpnRunning = _isVpnRunning.value
+        )
+    }
+
+    private fun maximizeMediaVolume() {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            audioManager.mode = AudioManager.MODE_NORMAL
+            val maxMusicVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxMusicVolume > 0) {
+                audioManager.setStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    maxMusicVolume,
+                    AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE
+                )
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Failed to maximize media volume", error)
+        }
     }
 }
