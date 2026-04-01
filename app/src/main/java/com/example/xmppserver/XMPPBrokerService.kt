@@ -40,6 +40,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +53,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.flow.combine
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -159,6 +160,9 @@ class XMPPBrokerService : VpnService() {
     @Volatile
     private var notificationJob: Job? = null
 
+    @Volatile
+    private var isForegroundActive = false
+
     private val _messages = MutableStateFlow<List<InterceptedMessage>>(emptyList())
     val messages: StateFlow<List<InterceptedMessage>> = _messages.asStateFlow()
     private val _audioMessages = MutableStateFlow<List<AudioMessageEntity>>(emptyList())
@@ -183,8 +187,6 @@ class XMPPBrokerService : VpnService() {
         preloadRecentAudioMessages()
         setupSecurityProviders()
         createNotificationChannel()
-        maximizeMediaVolume()
-        startForeground(NOTIFICATION_ID, buildNotification(currentNotificationState()))
         startNotificationUpdates()
     }
 
@@ -215,8 +217,9 @@ class XMPPBrokerService : VpnService() {
                 stopInternalVpn()
                 stopBrokerServer()
             }
+            else -> promoteToForeground(currentNotificationState())
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -228,6 +231,7 @@ class XMPPBrokerService : VpnService() {
 
     override fun onDestroy() {
         notificationJob?.cancel()
+        demoteFromForeground()
         stopInternalVpn()
         stopServer()
         audioMessageModule.shutdownNow()
@@ -519,6 +523,7 @@ class XMPPBrokerService : VpnService() {
             val iface = builder.establish()
             if (iface == null) {
                 _isVpnRunning.value = false
+                stopSelfIfIdle()
                 return false
             }
 
@@ -532,10 +537,12 @@ class XMPPBrokerService : VpnService() {
         } catch (e: SecurityException) {
             Log.e(TAG, "VPN permission not granted", e)
             _isVpnRunning.value = false
+            stopSelfIfIdle()
             false
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start internal VPN", e)
             _isVpnRunning.value = false
+            stopSelfIfIdle()
             false
         }
     }
@@ -556,6 +563,7 @@ class XMPPBrokerService : VpnService() {
         } catch (_: IOException) {
         }
         _isVpnRunning.value = false
+        stopSelfIfIdle()
     }
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
@@ -570,6 +578,7 @@ class XMPPBrokerService : VpnService() {
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             _status.value = "Mic init failed"
+            stopSelfIfIdle()
             return false
         }
 
@@ -600,6 +609,7 @@ class XMPPBrokerService : VpnService() {
                 }
                 _isMicCapturing.value = false
                 micStopRequested = false
+                stopSelfIfIdle()
             }
         }
         return true
@@ -2084,6 +2094,7 @@ class XMPPBrokerService : VpnService() {
         _isServerRunning.value = false
         _connectedClients.value = 0
         _status.value = "Server stopped"
+        stopSelfIfIdle()
     }
 
     private fun runSocketCloseOffMain(block: () -> Unit) {
@@ -2217,10 +2228,50 @@ class XMPPBrokerService : VpnService() {
                     isMicCapturing = mic,
                     isVpnRunning = vpn
                 )
-            }.collect { state ->
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
             }
+                .distinctUntilChanged()
+                .collect { state ->
+                    syncForegroundState(state)
+                }
         }
+    }
+
+    private fun syncForegroundState(state: BrokerNotificationState) {
+        if (shouldRunInForeground(state)) {
+            promoteToForeground(state)
+            return
+        }
+        demoteFromForeground()
+    }
+
+    private fun shouldRunInForeground(state: BrokerNotificationState): Boolean {
+        return state.isServerRunning || state.isVpnRunning || state.isMicCapturing
+    }
+
+    private fun promoteToForeground(state: BrokerNotificationState) {
+        val notification = buildNotification(state)
+        if (!isForegroundActive) {
+            startForeground(NOTIFICATION_ID, notification)
+            isForegroundActive = true
+        } else {
+            notificationManager.notify(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun demoteFromForeground() {
+        if (!isForegroundActive) {
+            notificationManager.cancel(NOTIFICATION_ID)
+            return
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        notificationManager.cancel(NOTIFICATION_ID)
+        isForegroundActive = false
+    }
+
+    private fun stopSelfIfIdle() {
+        if (_isServerRunning.value || _isVpnRunning.value || _isMicCapturing.value) return
+        demoteFromForeground()
+        stopSelf()
     }
 
     private fun currentNotificationState(): BrokerNotificationState {

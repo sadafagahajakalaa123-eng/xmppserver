@@ -49,6 +49,17 @@ class AudioMessageModule(
         val timestamp: Long
     )
 
+    private data class StoredAudioMeta(
+        val id: String,
+        val conversationId: String,
+        val sender: String,
+        val receiver: String,
+        val audioDurationMs: Long,
+        val timestamp: Long,
+        val direction: String,
+        val codec: String
+    )
+
     /** Base directory for audio files (external storage when available). */
     private val audioBaseDir: File
         get() {
@@ -93,6 +104,7 @@ class AudioMessageModule(
             direction = input.direction,
             codec = CODEC_ID
         )
+        writeStoredMeta(outputFile, entity)
         cacheMessage(entity)
         return entity
     }
@@ -194,47 +206,28 @@ class AudioMessageModule(
         base.walkTopDown()
             .filter { it.isFile && it.extension.equals("wav", ignoreCase = true) }
             .forEach { file ->
-                val payload = decodePayloadFromAudio(file) ?: return@forEach
-                val meta = parseAudioFileMeta(file)
-                val entity = AudioMessageEntity(
-                    id = meta?.messageId ?: buildFallbackId(file),
-                    conversationId = conversationIdFor(payload.sender, payload.receiver),
-                    sender = payload.sender,
-                    receiver = payload.receiver,
-                    audioPath = file.absolutePath,
-                    audioDurationMs = readWavDurationMs(file) ?: 0L,
-                    timestamp = meta?.timestamp ?: file.lastModified(),
-                    direction = meta?.direction ?: "unknown",
-                    codec = CODEC_ID
-                )
-                items.add(entity)
+                items += readStoredMeta(file)?.toEntity(file.absolutePath) ?: buildIndexedEntity(file)
             }
         return items
     }
 
     private suspend fun findMessageById(messageId: String): AudioMessageEntity? {
         ensureCacheLoaded()
-        synchronized(cacheGuard) {
-            cachedMessages[messageId]?.let { return it }
+        val cached = synchronized(cacheGuard) { cachedMessages[messageId] }
+        if (cached != null) {
+            if (hasResolvedRouting(cached)) return cached
+            resolveIndexedEntity(File(cached.audioPath))?.let { resolved ->
+                cacheMessage(resolved)
+                return resolved
+            }
+            return cached
         }
 
         val file = audioBaseDir.walkTopDown()
             .firstOrNull { it.isFile && it.extension.equals("wav", ignoreCase = true) && it.name.contains(messageId) }
             ?: return null
-        val payload = decodePayloadFromAudio(file) ?: return null
-        val meta = parseAudioFileMeta(file)
-        if (meta != null && meta.messageId != messageId) return null
-        val entity = AudioMessageEntity(
-            id = meta?.messageId ?: messageId,
-            conversationId = conversationIdFor(payload.sender, payload.receiver),
-            sender = payload.sender,
-            receiver = payload.receiver,
-            audioPath = file.absolutePath,
-            audioDurationMs = readWavDurationMs(file) ?: 0L,
-            timestamp = meta?.timestamp ?: file.lastModified(),
-            direction = meta?.direction ?: "unknown",
-            codec = CODEC_ID
-        )
+        val entity = resolveIndexedEntity(file) ?: buildIndexedEntity(file)
+        if (entity.id != messageId) return null
         cacheMessage(entity)
         return entity
     }
@@ -290,72 +283,110 @@ class AudioMessageModule(
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
 
-    private fun readWavDurationMs(file: File): Long? {
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        if (bytes.size < 44) return null
-        if (!bytes.startsWithAscii("RIFF", 0) || !bytes.startsWithAscii("WAVE", 8)) return null
+    private fun buildIndexedEntity(file: File): AudioMessageEntity {
+        val meta = parseAudioFileMeta(file)
+        return AudioMessageEntity(
+            id = meta?.messageId ?: buildFallbackId(file),
+            conversationId = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: UNKNOWN_CONVERSATION_ID,
+            sender = DEFAULT_JID,
+            receiver = DEFAULT_JID,
+            audioPath = file.absolutePath,
+            audioDurationMs = estimateAudioDurationMs(file),
+            timestamp = meta?.timestamp ?: file.lastModified(),
+            direction = meta?.direction ?: "unknown",
+            codec = CODEC_ID
+        )
+    }
 
-        var offset = 12
-        var sampleRate = 0
-        var channels = 0
-        var bitsPerSample = 0
-        var dataSize = 0
+    private suspend fun resolveIndexedEntity(file: File): AudioMessageEntity? {
+        readStoredMeta(file)?.let { return it.toEntity(file.absolutePath) }
+        val payload = decodePayloadFromAudio(file) ?: return null
+        val meta = parseAudioFileMeta(file)
+        val entity = AudioMessageEntity(
+            id = meta?.messageId ?: buildFallbackId(file),
+            conversationId = conversationIdFor(payload.sender, payload.receiver),
+            sender = payload.sender,
+            receiver = payload.receiver,
+            audioPath = file.absolutePath,
+            audioDurationMs = estimateAudioDurationMs(file),
+            timestamp = meta?.timestamp ?: file.lastModified(),
+            direction = meta?.direction ?: "unknown",
+            codec = CODEC_ID
+        )
+        writeStoredMeta(file, entity)
+        return entity
+    }
 
-        while (offset + 8 <= bytes.size) {
-            val chunkId = bytes.readAscii(offset, 4)
-            val chunkSize = bytes.readIntLe(offset + 4)
-            val chunkDataOffset = offset + 8
-            if (chunkDataOffset + chunkSize > bytes.size || chunkSize < 0) break
+    private fun hasResolvedRouting(entity: AudioMessageEntity): Boolean {
+        return entity.sender != DEFAULT_JID && entity.receiver != DEFAULT_JID
+    }
 
-            when (chunkId) {
-                "fmt " -> {
-                    if (chunkSize >= 16) {
-                        channels = bytes.readShortLe(chunkDataOffset + 2).toInt()
-                        sampleRate = bytes.readIntLe(chunkDataOffset + 4)
-                        bitsPerSample = bytes.readShortLe(chunkDataOffset + 14).toInt()
-                    }
-                }
-                "data" -> {
-                    dataSize = chunkSize
-                    break
-                }
-            }
-            offset = chunkDataOffset + chunkSize + (chunkSize and 1)
+    private fun estimateAudioDurationMs(file: File): Long {
+        val pcmBytes = (file.length() - WAV_HEADER_BYTES).coerceAtLeast(0L)
+        val bytesPerSecond = AudioSignalEncoder.DEFAULT_SAMPLE_RATE * PCM_BYTES_PER_SAMPLE
+        return if (bytesPerSecond > 0) (pcmBytes * 1000L) / bytesPerSecond else 0L
+    }
+
+    private fun metadataFileFor(audioFile: File): File {
+        return File(audioFile.parentFile, "${audioFile.nameWithoutExtension}.meta.json")
+    }
+
+    private fun writeStoredMeta(audioFile: File, entity: AudioMessageEntity) {
+        val metadata = JSONObject().apply {
+            put("id", entity.id)
+            put("conversationId", entity.conversationId)
+            put("sender", entity.sender)
+            put("receiver", entity.receiver)
+            put("audioDurationMs", entity.audioDurationMs)
+            put("timestamp", entity.timestamp)
+            put("direction", entity.direction)
+            put("codec", entity.codec)
         }
-
-        if (sampleRate <= 0 || channels <= 0 || bitsPerSample <= 0 || dataSize <= 0) return null
-        val bytesPerSecond = sampleRate * channels * (bitsPerSample / 8)
-        return if (bytesPerSecond > 0) (dataSize * 1000L) / bytesPerSecond else null
-    }
-
-    private fun ByteArray.startsWithAscii(value: String, offset: Int): Boolean {
-        if (offset < 0 || offset + value.length > size) return false
-        for (i in value.indices) {
-            if (this[offset + i].toInt() != value[i].code) return false
+        runCatching {
+            metadataFileFor(audioFile).writeText(metadata.toString(), Charsets.UTF_8)
         }
-        return true
     }
 
-    private fun ByteArray.readAscii(offset: Int, count: Int): String {
-        return String(this, offset, count, Charsets.US_ASCII)
+    private fun readStoredMeta(audioFile: File): StoredAudioMeta? {
+        val metadataText = runCatching { metadataFileFor(audioFile).readText(Charsets.UTF_8) }.getOrNull()
+            ?: return null
+        return try {
+            val json = JSONObject(metadataText)
+            StoredAudioMeta(
+                id = json.optString("id").ifBlank { buildFallbackId(audioFile) },
+                conversationId = json.optString("conversationId").ifBlank { UNKNOWN_CONVERSATION_ID },
+                sender = json.optString("sender").ifBlank { DEFAULT_JID },
+                receiver = json.optString("receiver").ifBlank { DEFAULT_JID },
+                audioDurationMs = json.optLong("audioDurationMs", estimateAudioDurationMs(audioFile)),
+                timestamp = json.optLong("timestamp", audioFile.lastModified()),
+                direction = json.optString("direction").ifBlank { "unknown" },
+                codec = json.optString("codec").ifBlank { CODEC_ID }
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private fun ByteArray.readIntLe(offset: Int): Int {
-        return (this[offset].toInt() and 0xFF) or
-            ((this[offset + 1].toInt() and 0xFF) shl 8) or
-            ((this[offset + 2].toInt() and 0xFF) shl 16) or
-            ((this[offset + 3].toInt() and 0xFF) shl 24)
-    }
-
-    private fun ByteArray.readShortLe(offset: Int): Short {
-        val value = (this[offset].toInt() and 0xFF) or
-            ((this[offset + 1].toInt() and 0xFF) shl 8)
-        return value.toShort()
+    private fun StoredAudioMeta.toEntity(audioPath: String): AudioMessageEntity {
+        return AudioMessageEntity(
+            id = id,
+            conversationId = conversationId,
+            sender = sender,
+            receiver = receiver,
+            audioPath = audioPath,
+            audioDurationMs = audioDurationMs,
+            timestamp = timestamp,
+            direction = direction,
+            codec = codec
+        )
     }
 
     companion object {
         private const val CODEC_ID = "aux-mfsk-v2"
         private const val DEFAULT_JID = "unknown@localhost"
+        private const val UNKNOWN_CONVERSATION_ID = "unknown"
+        private const val WAV_HEADER_BYTES = 44L
+        private const val PCM_BYTES_PER_SAMPLE = 2
         private val AUDIO_FILE_REGEX = Regex("^([A-Za-z]+)_(\\d+)_([0-9a-fA-F-]+)\\.wav$")
     }
 }

@@ -182,6 +182,7 @@ class MainActivity : AppCompatActivity() {
                     ensureRecordAudioPermission()
                     return@setOnClickListener
                 }
+                startAndBindService(runInForeground = true)
                 val ok = service.startMicCapture()
                 if (!ok) {
                     toast("Mic capture failed")
@@ -239,9 +240,11 @@ class MainActivity : AppCompatActivity() {
         releaseMediaPlayer()
     }
 
-    private fun startAndBindService() {
+    private fun startAndBindService(runInForeground: Boolean = false) {
         val intent = Intent(this, XMPPBrokerService::class.java)
-        ContextCompat.startForegroundService(this, intent)
+        if (runInForeground) {
+            ContextCompat.startForegroundService(this, intent)
+        }
         if (!isBound) {
             bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         }
@@ -560,6 +563,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startServerAndVpn(service: XMPPBrokerService) {
+        startAndBindService(runInForeground = true)
         if (!service.startInternalVpn()) {
             toast("Failed to start VPN")
             return
