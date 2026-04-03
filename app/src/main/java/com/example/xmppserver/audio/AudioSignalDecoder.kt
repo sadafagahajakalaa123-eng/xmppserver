@@ -6,7 +6,6 @@ import android.media.MediaRecorder
 import android.os.Build
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
-import java.io.ByteArrayOutputStream
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -47,11 +46,17 @@ class AudioSignalDecoder(
     private val jitterStepSamples = (sampleRate / 1000).coerceAtLeast(1)
     private val syncReference = buildSyncReference()
     private val syncReferenceEnergy = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
+    private val wakeCoeff = goertzelCoeff(AudioSignalProtocol.WAKE_FREQ_HZ)
+    private val eotCoeff = goertzelCoeff(AudioSignalProtocol.EOT_FREQ_HZ)
+    private val symbolCoefficients = DoubleArray(AudioSignalProtocol.SYMBOL_FREQS_HZ.size) { index ->
+        goertzelCoeff(AudioSignalProtocol.SYMBOL_FREQS_HZ[index])
+    }
 
     private var state = State.SEARCH_WAKE
     private val sampleBuffer = SlidingFloatBuffer()
     private val bandPassFilter = BandPassFilter(sampleRate)
-    private val frameBytes = ByteArrayOutputStream()
+    private val frameBytes = ByteArray(AudioSignalProtocol.MAX_FRAME_BYTES)
+    private var frameSize = 0
     private var cursor = 0
     private var syncSearchLimit = 0
     private var footerSearchLimit = 0
@@ -67,7 +72,7 @@ class AudioSignalDecoder(
         footerSearchLimit = 0
         expectedFrameBytes = -1
         pendingText = null
-        frameBytes.reset()
+        frameSize = 0
         sampleBuffer.clear()
         bandPassFilter.reset()
     }
@@ -172,7 +177,7 @@ class AudioSignalDecoder(
         val startCursor = cursor
         while (cursor + wakeSamples <= sampleBuffer.size) {
             val energy = windowEnergy(cursor, wakeSamples)
-            val score = goertzelNormalisedScore(cursor, wakeSamples, AudioSignalProtocol.WAKE_FREQ_HZ)
+            val score = goertzelNormalisedScore(cursor, wakeSamples, wakeCoeff, energy)
             if (energy >= MIN_SIGNAL_ENERGY && score >= WAKE_THRESHOLD) {
                 syncSearchLimit = cursor + wakeSamples + syncSamples * 3
                 cursor += wakeSamples
@@ -190,7 +195,7 @@ class AudioSignalDecoder(
             val correlation = chirpCorrelation(cursor)
             if (correlation >= SYNC_THRESHOLD) {
                 cursor += syncSamples
-                frameBytes.reset()
+                frameSize = 0
                 expectedFrameBytes = -1
                 pendingText = null
                 state = State.READ_FRAME
@@ -212,27 +217,27 @@ class AudioSignalDecoder(
                 resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                 return true
             }
-            frameBytes.write(byteValue)
-            val currentFrame = frameBytes.toByteArray()
-            when (currentFrame.size) {
-                1 -> if ((currentFrame[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) {
+            frameBytes[frameSize] = byteValue.toByte()
+            frameSize++
+            when (frameSize) {
+                1 -> if ((frameBytes[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) {
                     resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                     return true
                 }
 
-                2 -> if ((currentFrame[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) {
+                2 -> if ((frameBytes[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) {
                     resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                     return true
                 }
 
-                3 -> if ((currentFrame[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) {
+                3 -> if ((frameBytes[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) {
                     resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                     return true
                 }
 
                 AudioSignalProtocol.FRAME_HEADER_SIZE -> {
-                    val payloadLength = ((currentFrame[3].toInt() and 0xFF) shl 8) or
-                        (currentFrame[4].toInt() and 0xFF)
+                    val payloadLength = ((frameBytes[3].toInt() and 0xFF) shl 8) or
+                        (frameBytes[4].toInt() and 0xFF)
                     if (payloadLength <= 0 || payloadLength > AudioSignalProtocol.MAX_PAYLOAD_BYTES) {
                         resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                         return true
@@ -243,8 +248,8 @@ class AudioSignalDecoder(
                 }
             }
 
-            if (expectedFrameBytes > 0 && currentFrame.size >= expectedFrameBytes) {
-                val payload = AudioSignalProtocol.validateFrame(currentFrame.copyOf(expectedFrameBytes))
+            if (expectedFrameBytes > 0 && frameSize >= expectedFrameBytes) {
+                val payload = AudioSignalProtocol.validateFrame(frameBytes, expectedFrameBytes)
                     ?: run {
                         resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                         return true
@@ -266,7 +271,7 @@ class AudioSignalDecoder(
         val startCursor = cursor
         while (cursor + eotSamples <= sampleBuffer.size && cursor <= footerSearchLimit) {
             val energy = windowEnergy(cursor, eotSamples)
-            val score = goertzelNormalisedScore(cursor, eotSamples, AudioSignalProtocol.EOT_FREQ_HZ)
+            val score = goertzelNormalisedScore(cursor, eotSamples, eotCoeff, energy)
             if (energy >= MIN_SIGNAL_ENERGY && score >= EOT_THRESHOLD) {
                 results += message
                 resetForNextSearch(cursor + eotSamples)
@@ -304,8 +309,8 @@ class AudioSignalDecoder(
                     var localBest = Double.NEGATIVE_INFINITY
                     var localSecond = Double.NEGATIVE_INFINITY
                     var localBestIndex = -1
-                    AudioSignalProtocol.SYMBOL_FREQS_HZ.forEachIndexed { index, frequency ->
-                        val score = goertzelNormalisedScore(start, symbolSamples, frequency)
+                    for (index in symbolCoefficients.indices) {
+                        val score = goertzelNormalisedScore(start, symbolSamples, symbolCoefficients[index], energy)
                         if (score > localBest) {
                             localSecond = localBest
                             localBest = score
@@ -346,11 +351,13 @@ class AudioSignalDecoder(
         return dot / sqrt(energy * syncReferenceEnergy)
     }
 
-    private fun goertzelNormalisedScore(start: Int, length: Int, targetHz: Double): Double {
-        val energy = windowEnergy(start, length)
-        if (energy < MIN_SIGNAL_ENERGY) return 0.0
+    private fun goertzelCoeff(targetHz: Double): Double {
         val omega = (2.0 * PI * targetHz) / sampleRate.toDouble()
-        val coeff = 2.0 * cos(omega)
+        return 2.0 * cos(omega)
+    }
+
+    private fun goertzelNormalisedScore(start: Int, length: Int, coeff: Double, energy: Double): Double {
+        if (energy < MIN_SIGNAL_ENERGY) return 0.0
         var sPrev = 0.0
         var sPrev2 = 0.0
         val end = (start + length).coerceAtMost(sampleBuffer.size)
@@ -408,7 +415,7 @@ class AudioSignalDecoder(
         footerSearchLimit = 0
         expectedFrameBytes = -1
         pendingText = null
-        frameBytes.reset()
+        frameSize = 0
     }
 
     private fun resampleLinear(samples: ShortArray, srcRate: Int, dstRate: Int): ShortArray {

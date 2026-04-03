@@ -369,12 +369,8 @@ class XMPPBrokerService : VpnService() {
     }
 
     private suspend fun decodeFromAnyAudioFile(file: File): AudioMessageModule.DecodedAudioMessage? {
-        val pcm = decodeAudioFileToPcm16Mono(file) ?: return null
-        val wavFile = File(cacheDir, "decode_${System.currentTimeMillis()}.wav")
-        writeWavFile(wavFile, pcm, MIC_SAMPLE_RATE)
-        val decoded = audioMessageModule.decodeMessageFromWav(wavFile)
-        runCatching { wavFile.delete() }
-        return decoded
+        val samples = decodeAudioFileToPcm16Mono(file) ?: return null
+        return audioMessageModule.decodeMessageFromPcm16Mono(samples, MIC_SAMPLE_RATE)
     }
 
     private fun bareJid(value: String): String {
@@ -471,8 +467,12 @@ class XMPPBrokerService : VpnService() {
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
-                    val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
-                    val b64 = android.util.Base64.encodeToString(chunk, android.util.Base64.NO_WRAP)
+                    val b64 = android.util.Base64.encodeToString(
+                        buffer,
+                        0,
+                        read,
+                        android.util.Base64.NO_WRAP
+                    )
                     val dataId = "ibb-data-$ibbSid-$seq"
                     val dataXml = "<iq type='set' id='$dataId' from='${XmlUtils.escapeAttribute(from)}' to='${XmlUtils.escapeAttribute(toJid)}'>" +
                         "<data xmlns='${XmppConstants.IBB_NS}' sid='$ibbSid' seq='$seq'>$b64</data></iq>"
@@ -503,7 +503,11 @@ class XMPPBrokerService : VpnService() {
             true
         } finally {
             session.iqResultDeferreds.remove(siId)
-            session.iqResultDeferreds.keys.filter { it.contains(ibbSid) }.forEach { session.iqResultDeferreds.remove(it) }
+            for (key in session.iqResultDeferreds.keys) {
+                if (key.contains(ibbSid)) {
+                    session.iqResultDeferreds.remove(key)
+                }
+            }
         }
     }
 
@@ -616,9 +620,11 @@ class XMPPBrokerService : VpnService() {
     }
 
     fun stopMicCapture() {
-        synchronized(micGuard) {
+        val recorder = synchronized(micGuard) {
             micStopRequested = true
+            micRecorder
         }
+        runCatching { recorder?.stop() }
         _status.value = "Mic capture stopping..."
     }
 
@@ -627,16 +633,6 @@ class XMPPBrokerService : VpnService() {
         if (decoded == null) {
             _status.value = "Mic decode failed"
             Log.w(TAG, "Mic decode failed: CRC/cipher validation failed")
-            return
-        }
-        handleDecodedMicMessage(decoded)
-    }
-
-    private suspend fun handleDecodedMicWav(file: File) {
-        val decoded = audioMessageModule.decodeMessageFromWav(file)
-        if (decoded == null) {
-            _status.value = "Mic decode failed"
-            Log.w(TAG, "Mic decode failed: invalid payload")
             return
         }
         handleDecodedMicMessage(decoded)
@@ -659,47 +655,7 @@ class XMPPBrokerService : VpnService() {
         }
     }
 
-    private fun writeWavFile(file: File, pcmData: ByteArray, sampleRate: Int) {
-        val channels = 1
-        val bitsPerSample = 16
-        val byteRate = sampleRate * channels * (bitsPerSample / 8)
-        val blockAlign = channels * (bitsPerSample / 8)
-        val subchunk2Size = pcmData.size
-        val chunkSize = 36 + subchunk2Size
-
-        FileOutputStream(file).use { fos ->
-            fos.write("RIFF".toByteArray(Charsets.US_ASCII))
-            writeIntLe(fos, chunkSize)
-            fos.write("WAVE".toByteArray(Charsets.US_ASCII))
-
-            fos.write("fmt ".toByteArray(Charsets.US_ASCII))
-            writeIntLe(fos, 16)
-            writeShortLe(fos, 1)
-            writeShortLe(fos, channels.toShort())
-            writeIntLe(fos, sampleRate)
-            writeIntLe(fos, byteRate)
-            writeShortLe(fos, blockAlign.toShort())
-            writeShortLe(fos, bitsPerSample.toShort())
-
-            fos.write("data".toByteArray(Charsets.US_ASCII))
-            writeIntLe(fos, subchunk2Size)
-            fos.write(pcmData)
-        }
-    }
-
-    private fun writeIntLe(out: FileOutputStream, value: Int) {
-        out.write(value and 0xFF)
-        out.write((value ushr 8) and 0xFF)
-        out.write((value ushr 16) and 0xFF)
-        out.write((value ushr 24) and 0xFF)
-    }
-
-    private fun writeShortLe(out: FileOutputStream, value: Short) {
-        out.write(value.toInt() and 0xFF)
-        out.write((value.toInt() ushr 8) and 0xFF)
-    }
-
-    private fun decodeAudioFileToPcm16Mono(file: File): ByteArray? {
+    private fun decodeAudioFileToPcm16Mono(file: File): ShortArray? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         var selectedTrack = -1
@@ -791,7 +747,7 @@ class XMPPBrokerService : VpnService() {
                 }
             }
 
-            var pcmBytes = pcmOut.toByteArray()
+            val pcmBytes = pcmOut.toByteArray()
             if (pcmBytes.isEmpty()) return null
 
             var samples = bytesToShortsLE(pcmBytes)
@@ -801,7 +757,7 @@ class XMPPBrokerService : VpnService() {
             if (sampleRate != MIC_SAMPLE_RATE) {
                 samples = resampleLinear(samples, sampleRate, MIC_SAMPLE_RATE)
             }
-            return shortsToBytesLE(samples)
+            return samples
         } catch (e: Exception) {
             Log.w(TAG, "Audio decode failed for ${file.name}", e)
             return null
@@ -1863,8 +1819,8 @@ class XMPPBrokerService : VpnService() {
         val body = stanza.body?.trim().orEmpty()
         if (body.isEmpty()) return
 
-        val sender = stanza.from?.trim().takeUnless { it.isNullOrEmpty() } ?: session.boundJid
-        val receiver = stanza.to?.trim().takeUnless { it.isNullOrEmpty() } ?: session.boundJid
+        val sender = stanza.from?.trim()?.substringBefore('@').takeUnless { it.isNullOrEmpty() } ?: session.boundJid
+        val receiver = stanza.to?.trim()?.substringBefore('@').takeUnless { it.isNullOrEmpty() } ?: session.boundJid
         val direction = if (receiver.equals(session.boundJid, ignoreCase = true)) {
             "incoming"
         } else {
@@ -2099,7 +2055,7 @@ class XMPPBrokerService : VpnService() {
 
     private fun runSocketCloseOffMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            Thread(block, "xmpp-socket-close").start()
+            serviceScope.launch(Dispatchers.IO) { block() }
         } else {
             block()
         }

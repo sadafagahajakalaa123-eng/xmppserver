@@ -17,9 +17,17 @@ class AccountStore(context: Context) {
     )
 
     private val prefs = context.getSharedPreferences("xmpp_accounts", Context.MODE_PRIVATE)
+    private val accountGuard = Any()
+    private val secureRandom = SecureRandom()
+    private val sha256Digest = object : ThreadLocal<MessageDigest>() {
+        override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+    }
+
+    @Volatile
+    private var cachedAccounts: LinkedHashMap<String, StoredAccount>? = null
 
     fun listUsernames(): List<String> {
-        return readAccounts().keys.sorted()
+        return synchronized(accountGuard) { loadAccountsLocked().keys.sorted() }
     }
 
     fun addOrUpdateAccount(rawUsername: String, rawPassword: String): String {
@@ -29,15 +37,17 @@ class AccountStore(context: Context) {
         require(password.length >= 4) { "Password must be at least 4 chars" }
 
         val salt = ByteArray(16)
-        SecureRandom().nextBytes(salt)
+        secureRandom.nextBytes(salt)
 
         val hash = sha256(salt + password.toByteArray(StandardCharsets.UTF_8))
         val saltBase64 = Base64.encodeToString(salt, Base64.NO_WRAP)
         val hashBase64 = Base64.encodeToString(hash, Base64.NO_WRAP)
 
-        val accounts = readAccounts().toMutableMap()
-        accounts[username] = StoredAccount(username, saltBase64, hashBase64)
-        writeAccounts(accounts)
+        synchronized(accountGuard) {
+            val accounts = LinkedHashMap(loadAccountsLocked())
+            accounts[username] = StoredAccount(username, saltBase64, hashBase64)
+            writeAccountsLocked(accounts)
+        }
         return username
     }
 
@@ -45,10 +55,12 @@ class AccountStore(context: Context) {
         val username = normalizeUsername(rawUsername)
         if (username.isEmpty()) return false
 
-        val accounts = readAccounts().toMutableMap()
-        val removed = accounts.remove(username) != null
-        if (removed) writeAccounts(accounts)
-        return removed
+        return synchronized(accountGuard) {
+            val accounts = LinkedHashMap(loadAccountsLocked())
+            val removed = accounts.remove(username) != null
+            if (removed) writeAccountsLocked(accounts)
+            removed
+        }
     }
 
     fun verifyCredentials(authUsername: String, rawPassword: String): Boolean {
@@ -57,7 +69,7 @@ class AccountStore(context: Context) {
         val password = rawPassword.trim()
         if (password.isEmpty()) return false
 
-        val account = readAccounts()[username] ?: return false
+        val account = synchronized(accountGuard) { loadAccountsLocked()[username] } ?: return false
         val salt = decodeBase64(account.saltBase64) ?: return false
         val storedHash = decodeBase64(account.hashBase64) ?: return false
         val computedHash = sha256(salt + password.toByteArray(StandardCharsets.UTF_8))
@@ -73,7 +85,8 @@ class AccountStore(context: Context) {
     }
 
     private fun sha256(input: ByteArray): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
+        val digest = sha256Digest.get()
+        digest.reset()
         return digest.digest(input)
     }
 
@@ -85,9 +98,16 @@ class AccountStore(context: Context) {
         }
     }
 
-    private fun readAccounts(): Map<String, StoredAccount> {
+    private fun loadAccountsLocked(): LinkedHashMap<String, StoredAccount> {
+        cachedAccounts?.let { return it }
+        val loaded = readAccountsFromPrefs()
+        cachedAccounts = loaded
+        return loaded
+    }
+
+    private fun readAccountsFromPrefs(): LinkedHashMap<String, StoredAccount> {
         val raw = prefs.getString(KEY_ACCOUNTS_JSON, "{}").orEmpty()
-        val result = linkedMapOf<String, StoredAccount>()
+        val result = LinkedHashMap<String, StoredAccount>()
         val root = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -107,7 +127,7 @@ class AccountStore(context: Context) {
         return result
     }
 
-    private fun writeAccounts(accounts: Map<String, StoredAccount>) {
+    private fun writeAccountsLocked(accounts: LinkedHashMap<String, StoredAccount>) {
         val root = JSONObject()
         for ((username, account) in accounts) {
             val obj = JSONObject()
@@ -116,6 +136,7 @@ class AccountStore(context: Context) {
             root.put(username, obj)
         }
         prefs.edit().putString(KEY_ACCOUNTS_JSON, root.toString()).apply()
+        cachedAccounts = accounts
     }
 
     companion object {

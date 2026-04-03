@@ -88,7 +88,7 @@ class AudioMessageModule(
             receiver = input.receiver,
             body = input.body
         )
-        val encryptedText = crypto.encrypt(payloadJson)
+        val encryptedText =payloadJson// crypto.encrypt(payloadJson)
 
         val outputFile = prepareOutputFile(conversationId, input.direction, input.timestamp, messageId)
         val durationMs = toneSynthesizer.synthesizeToWavFromCipher(encryptedText, outputFile)
@@ -121,25 +121,30 @@ class AudioMessageModule(
     suspend fun decryptText(messageId: String): String? {
         val entity = getMessageById(messageId) ?: return null
         val cipherText = toneSynthesizer.decodeCipherFromWav(File(entity.audioPath)) ?: return null
-        val payload = crypto.decrypt(cipherText) ?: return null
+        val payload = cipherText//crypto.decrypt(cipherText) ?: return null
         return parsePayload(payload)?.body ?: payload
     }
 
     suspend fun decodeMessageFromWav(file: File): DecodedAudioMessage? {
         val payload = decodePayloadFromAudio(file) ?: return null
-        return DecodedAudioMessage(
-            sender = payload.sender,
-            receiver = payload.receiver,
-            body = payload.body
-        )
+        return payload.toDecodedAudioMessage()
+    }
+
+    suspend fun decodeMessageFromPcm16Mono(samples: ShortArray, sampleRate: Int): DecodedAudioMessage? {
+        val payload = decodePayloadFromPcm16Mono(samples, sampleRate) ?: return null
+        return payload.toDecodedAudioMessage()
     }
 
     suspend fun decodeCipherText(cipherText: String): DecodedAudioMessage? {
         val payload = decodePayloadFromCipherText(cipherText) ?: return null
+        return payload.toDecodedAudioMessage()
+    }
+
+    private fun AudioPayload.toDecodedAudioMessage(): DecodedAudioMessage {
         return DecodedAudioMessage(
-            sender = payload.sender,
-            receiver = payload.receiver,
-            body = payload.body
+            sender = sender + "@" + "localhost",
+            receiver = receiver + "@" + "localhost",
+            body = body
         )
     }
 
@@ -192,11 +197,15 @@ class AudioMessageModule(
 
     private suspend fun ensureCacheLoaded() {
         if (cacheLoaded) return
+        synchronized(cacheGuard) {
+            if (cacheLoaded) return
+        }
         val loaded = scanAudioFiles()
         synchronized(cacheGuard) {
+            if (cacheLoaded) return
             loaded.forEach { cachedMessages[it.id] = it }
+            cacheLoaded = true
         }
-        cacheLoaded = true
     }
 
     private suspend fun scanAudioFiles(): List<AudioMessageEntity> {
@@ -264,8 +273,13 @@ class AudioMessageModule(
         return decodePayloadFromCipherText(cipherText)
     }
 
+    private suspend fun decodePayloadFromPcm16Mono(samples: ShortArray, sampleRate: Int): AudioPayload? {
+        val cipherText = toneSynthesizer.decodeCipherFromPcm16Mono(samples, sampleRate) ?: return null
+        return decodePayloadFromCipherText(cipherText)
+    }
+
     private fun decodePayloadFromCipherText(cipherText: String): AudioPayload? {
-        val payload = crypto.decrypt(cipherText) ?: return null
+        val payload = cipherText //crypto.decrypt(cipherText) ?: return null
         return parsePayload(payload)
     }
 

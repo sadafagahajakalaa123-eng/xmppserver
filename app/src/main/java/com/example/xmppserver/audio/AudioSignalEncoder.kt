@@ -1,6 +1,7 @@
 package com.example.xmppserver.audio
 
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.sin
 
 class AudioSignalEncoder(
@@ -18,90 +19,107 @@ class AudioSignalEncoder(
 
     fun encodeBytes(payload: ByteArray): ShortArray {
         val frame = AudioSignalProtocol.buildFrame(payload)
-        val pcm = ArrayList<Short>(
-            AudioSignalProtocol.msToSamples(
-                AudioSignalProtocol.WAKE_MS +
-                    AudioSignalProtocol.SYNC_MS +
-                    AudioSignalProtocol.EOT_MS +
-                    frame.size * 2 * AudioSignalProtocol.SYMBOL_MS,
-                sampleRate
-            )
-        )
+        val wakeSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
+        val syncSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
+        val symbolSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYMBOL_MS, sampleRate)
+        val eotSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.EOT_MS, sampleRate)
+        val totalSamples = wakeSamples + syncSamples + eotSamples + (frame.size * 2 * symbolSamples)
+        val pcm = ShortArray(totalSamples)
 
-        appendTone(
+        var cursor = 0
+        cursor = appendTone(
             destination = pcm,
-            frequencyHz = AudioSignalProtocol.WAKE_FREQ_HZ,
-            durationMs = AudioSignalProtocol.WAKE_MS
+            startIndex = cursor,
+            sampleCount = wakeSamples,
+            frequencyHz = AudioSignalProtocol.WAKE_FREQ_HZ
         )
-        appendChirp(
+        cursor = appendChirp(
             destination = pcm,
+            startIndex = cursor,
+            sampleCount = syncSamples,
             startHz = AudioSignalProtocol.SYNC_START_HZ,
-            endHz = AudioSignalProtocol.SYNC_END_HZ,
-            durationMs = AudioSignalProtocol.SYNC_MS
+            endHz = AudioSignalProtocol.SYNC_END_HZ
         )
 
-        frame.forEach { byte ->
-            appendNibble(destination = pcm, nibble = (byte.toInt() ushr 4) and 0x0F)
-            appendNibble(destination = pcm, nibble = byte.toInt() and 0x0F)
+        for (byte in frame) {
+            cursor = appendNibble(
+                destination = pcm,
+                startIndex = cursor,
+                sampleCount = symbolSamples,
+                nibble = (byte.toInt() ushr 4) and 0x0F
+            )
+            cursor = appendNibble(
+                destination = pcm,
+                startIndex = cursor,
+                sampleCount = symbolSamples,
+                nibble = byte.toInt() and 0x0F
+            )
         }
 
-        appendTone(
+        cursor = appendTone(
             destination = pcm,
-            frequencyHz = AudioSignalProtocol.EOT_FREQ_HZ,
-            durationMs = AudioSignalProtocol.EOT_MS
+            startIndex = cursor,
+            sampleCount = eotSamples,
+            frequencyHz = AudioSignalProtocol.EOT_FREQ_HZ
         )
-
-        val out = ShortArray(pcm.size)
-        pcm.forEachIndexed { index, sample -> out[index] = sample }
-        return out
+        return if (cursor == pcm.size) pcm else pcm.copyOf(cursor)
     }
 
-    private fun appendNibble(destination: MutableList<Short>, nibble: Int) {
-        appendTone(
+    private fun appendNibble(
+        destination: ShortArray,
+        startIndex: Int,
+        sampleCount: Int,
+        nibble: Int
+    ): Int {
+        return appendTone(
             destination = destination,
-            frequencyHz = AudioSignalProtocol.SYMBOL_FREQS_HZ[nibble],
-            durationMs = AudioSignalProtocol.SYMBOL_MS
+            startIndex = startIndex,
+            sampleCount = sampleCount,
+            frequencyHz = AudioSignalProtocol.SYMBOL_FREQS_HZ[nibble]
         )
     }
 
     private fun appendTone(
-        destination: MutableList<Short>,
-        frequencyHz: Double,
-        durationMs: Int
-    ) {
-        val sampleCount = AudioSignalProtocol.msToSamples(durationMs, sampleRate)
+        destination: ShortArray,
+        startIndex: Int,
+        sampleCount: Int,
+        frequencyHz: Double
+    ): Int {
         val amplitude = (Short.MAX_VALUE * 0.58).toInt()
         val edgeSamples = (sampleCount * 0.08).toInt().coerceAtLeast(1)
+        val angularStep = (2.0 * PI * frequencyHz) / sampleRate.toDouble()
         for (i in 0 until sampleCount) {
             val envelope = when {
                 i < edgeSamples -> i.toDouble() / edgeSamples.toDouble()
                 i >= sampleCount - edgeSamples -> (sampleCount - i).toDouble() / edgeSamples.toDouble()
                 else -> 1.0
             }.coerceIn(0.0, 1.0)
-            val angle = (2.0 * PI * frequencyHz * i) / sampleRate.toDouble()
-            destination += (sin(angle) * amplitude * envelope).toInt()
+            val angle = angularStep * i
+            destination[startIndex + i] = (sin(angle) * amplitude * envelope).toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 .toShort()
         }
+        return startIndex + sampleCount
     }
 
     private fun appendChirp(
-        destination: MutableList<Short>,
+        destination: ShortArray,
+        startIndex: Int,
+        sampleCount: Int,
         startHz: Double,
-        endHz: Double,
-        durationMs: Int
-    ) {
-        val sampleCount = AudioSignalProtocol.msToSamples(durationMs, sampleRate)
+        endHz: Double
+    ): Int {
         val amplitude = (Short.MAX_VALUE * 0.58).toInt()
         val durationSeconds = sampleCount / sampleRate.toDouble()
         val sweepRate = (endHz - startHz) / durationSeconds.coerceAtLeast(1e-6)
         for (i in 0 until sampleCount) {
             val t = i / sampleRate.toDouble()
             val phase = 2.0 * PI * (startHz * t + 0.5 * sweepRate * t * t)
-            val envelope = 0.5 - 0.5 * kotlin.math.cos((2.0 * PI * i) / (sampleCount - 1).coerceAtLeast(1))
-            destination += (sin(phase) * amplitude * envelope).toInt()
+            val envelope = 0.5 - 0.5 * cos((2.0 * PI * i) / (sampleCount - 1).coerceAtLeast(1))
+            destination[startIndex + i] = (sin(phase) * amplitude * envelope).toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 .toShort()
         }
+        return startIndex + sampleCount
     }
 }

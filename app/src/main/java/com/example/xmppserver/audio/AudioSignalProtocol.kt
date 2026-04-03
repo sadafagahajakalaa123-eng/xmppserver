@@ -19,6 +19,7 @@ internal object AudioSignalProtocol {
     const val FRAME_VERSION = 0x01
     const val FRAME_HEADER_SIZE = 5
     const val FRAME_CRC_SIZE = 2
+    const val MAX_FRAME_BYTES = FRAME_HEADER_SIZE + MAX_PAYLOAD_BYTES + FRAME_CRC_SIZE
 
     val SYMBOL_FREQS_HZ = doubleArrayOf(
         1320.0, 1450.0, 1580.0, 1710.0,
@@ -49,7 +50,11 @@ internal object AudioSignalProtocol {
     }
 
     fun validateFrame(frame: ByteArray): ByteArray? {
-        if (frame.size < FRAME_HEADER_SIZE + FRAME_CRC_SIZE) return null
+        return validateFrame(frame, frame.size)
+    }
+
+    fun validateFrame(frame: ByteArray, frameSize: Int): ByteArray? {
+        if (frameSize < FRAME_HEADER_SIZE + FRAME_CRC_SIZE) return null
         if ((frame[0].toInt() and 0xFF) != FRAME_MAGIC_0) return null
         if ((frame[1].toInt() and 0xFF) != FRAME_MAGIC_1) return null
         if ((frame[2].toInt() and 0xFF) != FRAME_VERSION) return null
@@ -57,7 +62,7 @@ internal object AudioSignalProtocol {
             (frame[4].toInt() and 0xFF)
         if (payloadLength <= 0 || payloadLength > MAX_PAYLOAD_BYTES) return null
         val expectedSize = FRAME_HEADER_SIZE + payloadLength + FRAME_CRC_SIZE
-        if (frame.size != expectedSize) return null
+        if (frameSize != expectedSize) return null
         val expectedCrc = ((frame[expectedSize - 2].toInt() and 0xFF) shl 8) or
             (frame[expectedSize - 1].toInt() and 0xFF)
         val actualCrc = crc16(frame, 0, expectedSize - FRAME_CRC_SIZE)
