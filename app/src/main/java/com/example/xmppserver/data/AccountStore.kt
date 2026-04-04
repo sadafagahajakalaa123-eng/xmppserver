@@ -85,7 +85,7 @@ class AccountStore(context: Context) {
     }
 
     private fun sha256(input: ByteArray): ByteArray {
-        val digest = sha256Digest.get()
+        val digest = requireNotNull(sha256Digest.get())
         digest.reset()
         return digest.digest(input)
     }

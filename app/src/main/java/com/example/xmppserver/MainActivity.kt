@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var serverToggleButton: Button
     private lateinit var manageAccountsButton: Button
     private lateinit var micToggleButton: Button
+    private lateinit var micDebugToggleButton: Button
+    private lateinit var micDebugText: TextView
     private lateinit var audioListContainer: LinearLayout
     private lateinit var decryptedText: TextView
     private lateinit var targetJidInput: EditText
@@ -122,6 +124,7 @@ class MainActivity : AppCompatActivity() {
             isBound = true
             startCollectors(brokerService!!)
             micToggleButton.isEnabled = true
+            micDebugToggleButton.isEnabled = true
             decodeAudioFileButton.isEnabled = true
             pendingDecodeUri?.let { uri ->
                 pendingDecodeUri = null
@@ -140,6 +143,9 @@ class MainActivity : AppCompatActivity() {
             decodeAudioFileButton.isEnabled = false
             micToggleButton.isEnabled = false
             micToggleButton.text = "Start Mic Capture"
+            micDebugToggleButton.isEnabled = false
+            micDebugToggleButton.text = "Mic Debug: Off"
+            micDebugText.text = "Mic Debug disabled"
             clearAudioList()
         }
     }
@@ -188,6 +194,15 @@ class MainActivity : AppCompatActivity() {
                     toast("Mic capture failed")
                 }
             }
+        }
+
+        micDebugToggleButton.setOnClickListener {
+            val service = brokerService
+            if (!isBound || service == null) {
+                toast("Service not connected yet")
+                return@setOnClickListener
+            }
+            service.setMicDebugEnabled(!service.isMicDebugEnabled.value)
         }
 
         sendButton.setOnClickListener {
@@ -274,6 +289,25 @@ class MainActivity : AppCompatActivity() {
             launch {
                 service.isMicCapturing.collectLatest { capturing ->
                     micToggleButton.text = if (capturing) "Stop Mic Capture" else "Start Mic Capture"
+                }
+            }
+            launch {
+                service.isMicDebugEnabled.collectLatest { enabled ->
+                    micDebugToggleButton.text = if (enabled) "Mic Debug: On" else "Mic Debug: Off"
+                    if (!enabled) {
+                        micDebugText.text = "Mic Debug disabled"
+                    }
+                }
+            }
+            launch {
+                service.micDebugLines.collectLatest { lines ->
+                    if (service.isMicDebugEnabled.value) {
+                        micDebugText.text = if (lines.isEmpty()) {
+                            "Mic Debug waiting..."
+                        } else {
+                            lines.joinToString("\n")
+                        }
+                    }
                 }
             }
             launch {
@@ -478,6 +512,17 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
         }
 
+        micDebugToggleButton = Button(this).apply {
+            text = "Mic Debug: Off"
+            isEnabled = false
+        }
+
+        micDebugText = TextView(this).apply {
+            text = "Mic Debug disabled"
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(0x1100FFAA)
+        }
+
         val audioTitle = TextView(this).apply {
             text = "Audio Messages"
             setPadding(0, this@MainActivity.dp(12), 0, this@MainActivity.dp(8))
@@ -534,6 +579,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(serverToggleButton, fullWidthWrapParams(8))
         root.addView(manageAccountsButton, fullWidthWrapParams(8))
         root.addView(micToggleButton, fullWidthWrapParams(8))
+        root.addView(micDebugToggleButton, fullWidthWrapParams(8))
+        root.addView(micDebugText, fullWidthWrapParams(8))
         root.addView(audioTitle, fullWidthWrapParams(8))
         root.addView(
             audioScroll,

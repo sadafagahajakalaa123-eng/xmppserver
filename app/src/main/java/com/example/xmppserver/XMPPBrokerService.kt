@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -72,6 +73,7 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.Security
 import java.util.ArrayDeque
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.KeyManagerFactory
@@ -178,6 +180,10 @@ class XMPPBrokerService : VpnService() {
     val isVpnRunning: StateFlow<Boolean> = _isVpnRunning.asStateFlow()
     private val _isMicCapturing = MutableStateFlow(false)
     val isMicCapturing: StateFlow<Boolean> = _isMicCapturing.asStateFlow()
+    private val _isMicDebugEnabled = MutableStateFlow(false)
+    val isMicDebugEnabled: StateFlow<Boolean> = _isMicDebugEnabled.asStateFlow()
+    private val _micDebugLines = MutableStateFlow<List<String>>(emptyList())
+    val micDebugLines: StateFlow<List<String>> = _micDebugLines.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -577,10 +583,12 @@ class XMPPBrokerService : VpnService() {
             micStopRequested = false
         }
 
-        val signalDecoder = AudioSignalDecoder()
-        val recorder = signalDecoder.createAudioRecord()
+        val signalDecoder = AudioSignalDecoder { event -> appendMicDebug(event) }
+        val captureHandle = signalDecoder.createAudioRecord()
+        val recorder = captureHandle.record
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
+            appendMicDebug("Mic init failed")
             _status.value = "Mic init failed"
             stopSelfIfIdle()
             return false
@@ -590,7 +598,19 @@ class XMPPBrokerService : VpnService() {
             micRecorder = recorder
         }
         _isMicCapturing.value = true
-        _status.value = "Mic capture started (${MIC_SAMPLE_RATE} Hz, UNPROCESSED)"
+        _status.value = "Mic capture started (${MIC_SAMPLE_RATE} Hz, ${captureHandle.sourceLabel})"
+        appendMicDebug("Listening (${captureHandle.sourceLabel}, ${MIC_SAMPLE_RATE} Hz)")
+
+        val decodeQueue = Channel<String>(Channel.UNLIMITED)
+        val decodeJob = serviceScope.launch(Dispatchers.IO) {
+            for (cipherText in decodeQueue) {
+                try {
+                    handleDecodedMicCipherText(cipherText)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Mic decoded message handling failed", e)
+                }
+            }
+        }
 
         micJob = serviceScope.launch(Dispatchers.IO) {
             try {
@@ -600,19 +620,25 @@ class XMPPBrokerService : VpnService() {
                     onDecoded = { cipherText ->
                         val normalized = cipherText.trim()
                         if (normalized.isNotEmpty()) {
-                            handleDecodedMicCipherText(normalized)
+                            decodeQueue.trySend(normalized)
                         }
                     }
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Mic capture failed", e)
+                appendMicDebug("Capture failed: ${e.javaClass.simpleName}")
             } finally {
+                decodeQueue.close()
+                withTimeoutOrNull(2_000L) {
+                    decodeJob.join()
+                } ?: decodeJob.cancel()
                 runCatching { recorder.release() }
                 synchronized(micGuard) {
                     micRecorder = null
                 }
                 _isMicCapturing.value = false
                 micStopRequested = false
+                appendMicDebug("Capture stopped")
                 stopSelfIfIdle()
             }
         }
@@ -624,17 +650,48 @@ class XMPPBrokerService : VpnService() {
             micStopRequested = true
             micRecorder
         }
+        appendMicDebug("Capture stopping")
         runCatching { recorder?.stop() }
         _status.value = "Mic capture stopping..."
+    }
+
+    fun setMicDebugEnabled(enabled: Boolean) {
+        _isMicDebugEnabled.value = enabled
+        _micDebugLines.value = if (enabled) {
+            listOf(formatMicDebugLine("Debug mode enabled"))
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun appendMicDebug(message: String) {
+        if (!_isMicDebugEnabled.value) return
+        val line = formatMicDebugLine(message)
+        _micDebugLines.update { current ->
+            val next = current + line
+            if (next.size > 12) next.takeLast(12) else next
+        }
+    }
+
+    private fun formatMicDebugLine(message: String): String {
+        val now = Date()
+        return String.format(
+            Locale.US,
+            "%1\$tH:%1\$tM:%1\$tS.%1\$tL  %2\$s",
+            now,
+            message
+        )
     }
 
     private suspend fun handleDecodedMicCipherText(cipherText: String) {
         val decoded = audioMessageModule.decodeCipherText(cipherText)
         if (decoded == null) {
+            appendMicDebug("Payload decode failed")
             _status.value = "Mic decode failed"
             Log.w(TAG, "Mic decode failed: CRC/cipher validation failed")
             return
         }
+        appendMicDebug("Payload decrypted")
         handleDecodedMicMessage(decoded)
     }
 
@@ -644,10 +701,12 @@ class XMPPBrokerService : VpnService() {
         val body = decoded.body.trim()
         Log.i(TAG, "Mic decode result sender=$sender receiver=$receiver body=$body")
         if (sender.isEmpty() || receiver.isEmpty() || body.isEmpty()) {
+            appendMicDebug("Message incomplete")
             _status.value = "Mic decode incomplete"
             return
         }
         val sent = sendMessageToJid(sender, receiver, body)
+        appendMicDebug(if (sent) "Message routed to $receiver" else "No connected client for $receiver")
         _status.value = if (sent) {
             "Mic message sent to $receiver"
         } else {
