@@ -664,7 +664,7 @@ class XMPPBrokerService : VpnService() {
         }
     }
 
-    private fun appendMicDebug(message: String) {
+    fun appendMicDebug(message: String) {
         if (!_isMicDebugEnabled.value) return
         val line = formatMicDebugLine(message)
         _micDebugLines.update { current ->
