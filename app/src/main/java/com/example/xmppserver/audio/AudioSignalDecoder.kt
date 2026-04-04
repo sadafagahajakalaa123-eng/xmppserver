@@ -4,6 +4,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import java.util.Locale
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlin.math.PI
@@ -23,7 +24,9 @@ class AudioSignalDecoder(
         private const val EOT_THRESHOLD = 0.14
         private const val SYMBOL_THRESHOLD = 0.10
         private const val SYMBOL_SEPARATION_RATIO = 1.12
+        private const val SYNC_WAIT_THRESHOLD = 0.19
         private const val SYNC_THRESHOLD = 0.22
+        private const val MAX_SYNC_WAIT_EXTENSIONS = 2
         private const val RECORD_BUFFER_CHUNKS = 4
     }
 
@@ -55,11 +58,13 @@ class AudioSignalDecoder(
     private val footerSearchPaddingSamples = maxOf(eotSamples * 4, symbolSamples * 4)
     private val wakeToSyncBacktrackSamples = wakeSamples
     private val frameStartBacktrackSamples = (symbolSamples / 2).coerceAtLeast(1)
-    private val frameStartSearchSamples = maxOf(symbolSamples * 2, syncSamples)
-    private val frameStartSearchStepSamples = (symbolSamples / 12).coerceAtLeast(1)
+    private val frameStartSearchSamples = maxOf(symbolSamples * 4, syncSamples * 2)
+    private val frameStartSearchStepSamples = (symbolSamples / 16).coerceAtLeast(1)
+    private val frameHeaderProbeSamples = frameStartSearchSamples + (symbolSamples * 10)
+    private val syncWaitExtensionSamples = maxOf(syncSamples * 6, symbolSamples * 6)
     private val eotSearchBacktrackSamples = maxOf(symbolSamples, eotSamples / 2)
     private val jitterSamples = (symbolSamples / 2).coerceAtLeast(1)
-    private val jitterStepSamples = (symbolSamples / 12).coerceAtLeast(1)
+    private val jitterStepSamples = (symbolSamples / 16).coerceAtLeast(1)
     private val syncReference = buildSyncReference()
     private val syncReferenceEnergy = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
     private val wakeCoeff = goertzelCoeff(AudioSignalProtocol.WAKE_FREQ_HZ)
@@ -79,6 +84,7 @@ class AudioSignalDecoder(
     private var expectedFrameBytes = -1
     private var pendingText: String? = null
     private var lastSyncCursor = -1
+    private var syncWaitExtensions = 0
     private var autoPaddedEot = false
 
     data class AudioCaptureHandle(
@@ -96,6 +102,7 @@ class AudioSignalDecoder(
         expectedFrameBytes = -1
         pendingText = null
         lastSyncCursor = -1
+        syncWaitExtensions = 0
         autoPaddedEot = false
         frameSize = 0
         sampleBuffer.clear()
@@ -211,38 +218,48 @@ class AudioSignalDecoder(
 
     private fun searchWakeTone(): Boolean {
         val startCursor = cursor
+        var weakEnergy: Double? = null
         while (cursor + wakeSamples <= sampleBuffer.size) {
             val energy = windowEnergy(cursor, wakeSamples)
+            weakEnergy = trackWeakSignalEnergy(weakEnergy, energy)
             val score = goertzelNormalisedScore(cursor, wakeSamples, wakeCoeff, energy)
             if (energy >= MIN_SIGNAL_ENERGY && score >= WAKE_THRESHOLD) {
                 val detectedWakeStart = cursor
+                emitWeakEnergy("Wake", weakEnergy)
                 emitDebug("Wake detected")
                 cursor = (detectedWakeStart + wakeSamples - wakeToSyncBacktrackSamples).coerceAtLeast(0)
                 syncSearchLimit = detectedWakeStart + wakeSamples + syncSearchPaddingSamples
+                syncWaitExtensions = 0
                 state = State.SEARCH_SYNC
                 return true
             }
             cursor += searchHopSamples
         }
+        emitWeakEnergy("Wake", weakEnergy)
         return cursor != startCursor
     }
 
     private fun searchSyncWord(): Boolean {
         val startCursor = cursor
+        var bestCorrelation = Double.NEGATIVE_INFINITY
+        var weakEnergy: Double? = null
         if (cursor > syncSearchLimit) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
             emitDebug("Sync timeout")
             resetForNextSearch((cursor - syncSamples).coerceAtLeast(0))
             return true
         }
         if (cursor + syncSamples > sampleBuffer.size) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
             return false
         }
 
         val scanEnd = minOf(syncSearchLimit, sampleBuffer.size - syncSamples)
-        var bestCorrelation = Double.NEGATIVE_INFINITY
         var bestCursor = -1
         var scanCursor = cursor
         while (scanCursor <= scanEnd) {
+            val energy = windowEnergy(scanCursor, syncSamples)
+            weakEnergy = trackWeakSignalEnergy(weakEnergy, energy)
             val correlation = chirpCorrelation(scanCursor)
             if (correlation > bestCorrelation) {
                 bestCorrelation = correlation
@@ -254,15 +271,20 @@ class AudioSignalDecoder(
         if (bestCursor >= 0 && bestCorrelation >= SYNC_THRESHOLD) {
             val estimatedFrameStart = (bestCursor + syncSamples - frameStartBacktrackSamples).coerceAtLeast(0)
             val alignedFrameStart = locateFrameStart(estimatedFrameStart)
-            val headerProbeEnd = estimatedFrameStart + (symbolSamples * 6)
+            val headerProbeEnd = estimatedFrameStart + frameHeaderProbeSamples
             if (alignedFrameStart == null) {
-                if (sampleBuffer.size < headerProbeEnd && scanEnd < syncSearchLimit) {
+                emitSyncDiagnostics(bestCorrelation, weakEnergy)
+                emitDebug("Sync hit ${formatCorrelation(bestCorrelation)}, but Header Search failed")
+                if (sampleBuffer.size < headerProbeEnd) {
+                    maybeExtendSyncWindow(headerProbeEnd + syncSearchStepSamples, bestCorrelation)
                     cursor = bestCursor
-                    return cursor != startCursor
+                    emitDebug("Sync waiting for header")
+                    return false
                 }
                 cursor = (bestCursor + syncSearchStepSamples).coerceAtLeast(startCursor + 1)
                 return true
             }
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
             emitDebug("Sync locked")
             lastSyncCursor = bestCursor
             cursor = alignedFrameStart
@@ -273,16 +295,34 @@ class AudioSignalDecoder(
             return true
         }
 
+        if (bestCursor >= 0 && bestCorrelation >= SYNC_WAIT_THRESHOLD && scanEnd < syncSearchLimit) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
+            cursor = bestCursor.coerceAtLeast(startCursor)
+            emitDebug("Sync candidate ${formatCorrelation(bestCorrelation)} waiting")
+            return false
+        }
+
+        if (bestCursor >= 0 && bestCorrelation >= SYNC_WAIT_THRESHOLD && scanEnd >= syncSearchLimit) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
+            maybeExtendSyncWindow(syncSearchLimit + syncWaitExtensionSamples, bestCorrelation)
+            cursor = bestCursor.coerceAtLeast(startCursor)
+            emitDebug("Sync candidate ${formatCorrelation(bestCorrelation)} waiting")
+            return false
+        }
+
         if (scanEnd < syncSearchLimit) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
             cursor = scanEnd.coerceAtLeast(startCursor)
             return cursor != startCursor
         }
 
         if (scanCursor > syncSearchLimit) {
+            emitSyncDiagnostics(bestCorrelation, weakEnergy)
             emitDebug("Sync timeout")
             resetForNextSearch((scanEnd - syncSamples).coerceAtLeast(0))
             return true
         }
+        emitSyncDiagnostics(bestCorrelation, weakEnergy)
         return cursor != startCursor
     }
 
@@ -477,8 +517,10 @@ class AudioSignalDecoder(
 
     private fun locateFrameStart(estimatedCursor: Int): Int? {
         val searchStart = (estimatedCursor - frameStartSearchSamples).coerceAtLeast(0)
+        val latestCandidateStart = sampleBuffer.size - (symbolSamples * 10)
+        if (latestCandidateStart < searchStart) return null
         val searchEnd = (estimatedCursor + frameStartSearchSamples)
-            .coerceAtMost(sampleBuffer.size - symbolSamples * 2)
+            .coerceAtMost(latestCandidateStart)
         var candidateCursor = searchStart
         while (candidateCursor <= searchEnd) {
             val first = decodeByteAt(candidateCursor)
@@ -487,7 +529,16 @@ class AudioSignalDecoder(
                 if (second != null && second.value == AudioSignalProtocol.FRAME_MAGIC_1) {
                     val third = decodeByteAt(second.nextCursor)
                     if (third != null && third.value == AudioSignalProtocol.FRAME_VERSION) {
-                        return candidateCursor
+                        val lengthHigh = decodeByteAt(third.nextCursor)
+                        if (lengthHigh != null) {
+                            val lengthLow = decodeByteAt(lengthHigh.nextCursor)
+                            if (lengthLow != null) {
+                                val payloadLength = (lengthHigh.value shl 8) or lengthLow.value
+                                if (payloadLength in 1..AudioSignalProtocol.MAX_PAYLOAD_BYTES) {
+                                    return candidateCursor
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -575,6 +626,7 @@ class AudioSignalDecoder(
         expectedFrameBytes = -1
         pendingText = null
         lastSyncCursor = -1
+        syncWaitExtensions = 0
         autoPaddedEot = false
         frameSize = 0
     }
@@ -591,6 +643,7 @@ class AudioSignalDecoder(
             cursor = nextCursor
             expectedFrameBytes = -1
             pendingText = null
+            syncWaitExtensions = 0
             autoPaddedEot = false
             frameSize = 0
         } else {
@@ -624,6 +677,41 @@ class AudioSignalDecoder(
 
     private fun emitDebug(message: String) {
         onDebugEvent?.invoke(message)
+    }
+
+    private fun maybeExtendSyncWindow(targetLimit: Int, correlation: Double) {
+        if (syncWaitExtensions >= MAX_SYNC_WAIT_EXTENSIONS) return
+        val nextLimit = maxOf(syncSearchLimit, targetLimit)
+        if (nextLimit <= syncSearchLimit) return
+        syncSearchLimit = nextLimit
+        syncWaitExtensions++
+        emitDebug("Sync window extended to ${formatCorrelation(correlation)}")
+    }
+
+    private fun emitSyncDiagnostics(bestCorrelation: Double, weakEnergy: Double?) {
+        emitDebug("Sync bestCorrelation=${formatCorrelation(bestCorrelation)}")
+        emitWeakEnergy("Sync", weakEnergy)
+    }
+
+    private fun emitWeakEnergy(label: String, weakEnergy: Double?) {
+        weakEnergy ?: return
+        emitDebug("$label near floor energy=${formatEnergy(weakEnergy)}")
+    }
+
+    private fun trackWeakSignalEnergy(currentBest: Double?, energy: Double): Double? {
+        val nearFloorUpperBound = MIN_SIGNAL_ENERGY * 8.0
+        if (energy < MIN_SIGNAL_ENERGY || energy > nearFloorUpperBound) return currentBest
+        return maxOf(currentBest ?: energy, energy)
+    }
+
+    private fun formatCorrelation(value: Double): String {
+        if (!value.isFinite()) return "n/a"
+        return String.format(Locale.US, "%.4f", value)
+    }
+
+    private fun formatEnergy(value: Double): String {
+        if (!value.isFinite()) return "n/a"
+        return String.format(Locale.US, "%.3e", value)
     }
 
     private fun appendPaddingSilence(sampleCount: Int) {

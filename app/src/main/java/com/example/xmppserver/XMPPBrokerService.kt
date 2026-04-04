@@ -669,7 +669,7 @@ class XMPPBrokerService : VpnService() {
         val line = formatMicDebugLine(message)
         _micDebugLines.update { current ->
             val next = current + line
-            if (next.size > 12) next.takeLast(12) else next
+            if (next.size > 500) next.takeLast(500) else next
         }
     }
 

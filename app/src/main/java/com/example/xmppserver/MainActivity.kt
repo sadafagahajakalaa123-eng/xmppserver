@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
             brokerService = binder.getService()
             isBound = true
             startCollectors(brokerService!!)
-            toggleUiInteractivity(true) // تم التأكد من تعريفها بالأسفل
+            toggleUiInteractivity(true)
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             isBound = false
@@ -101,13 +101,14 @@ class MainActivity : AppCompatActivity() {
         releaseMediaPlayer()
     }
 
-    // --- UI BUILDING (Material Style) ---
+    // --- UI BUILDING (Material & Professional) ---
     private fun buildModernUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#121212"))
         }
 
+        // Header Card
         val header = CardView(this).apply {
             radius = 0f
             cardElevation = dp(8).toFloat()
@@ -116,13 +117,15 @@ class MainActivity : AppCompatActivity() {
         }
         statusText = TextView(this).apply {
             text = "🔴 SERVER DISCONNECTED"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#FF5252"))
             textSize = 14f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.05f
         }
         header.addView(statusText)
         root.addView(header)
 
+        // Navigation Tabs
         val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#1F1F1F"))
@@ -157,7 +160,7 @@ class MainActivity : AppCompatActivity() {
 
         serverToggleButton = createMaterialButton("START SERVER", "#4CAF50") { toggleServer() }
         manageAccountButton = createMaterialButton("MANAGE ACCOUNTS", "#37474F") {
-            try { startActivity(Intent(this, AccountManagerActivity::class.java)) } catch (e: Exception) { toast("Activity Not Found") }
+            try { startActivity(Intent(this, AccountManagerActivity::class.java)) } catch (e: Exception) { toast("Error: Account Manager not found") }
         }
         micToggleButton = createMaterialButton("START MIC", "#FF9800") { toggleMic() }
         micDebugToggleButton = createMaterialButton("DEBUG: OFF", "#263238") {
@@ -165,22 +168,23 @@ class MainActivity : AppCompatActivity() {
             brokerService?.setMicDebugEnabled(!current)
         }
 
+        // Terminal/Console Card
         val consoleCard = CardView(this).apply {
-            radius = dp(8).toFloat()
+            radius = dp(12).toFloat()
             setCardBackgroundColor(Color.BLACK)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(16) }
+            layoutParams = LinearLayout.LayoutParams(-1, dp(250)).apply { topMargin = dp(16) }
         }
 
         micDebugText = TextView(this).apply {
-            text = "Console ready...\nLong press to copy logs."
-            setTextColor(Color.parseColor("#00E676"))
+            text = "System: Console Ready. Turn DEBUG ON to see logs.\n(Long press to copy entire log)"
+            setTextColor(Color.parseColor("#00E676")) // Matrix Green
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnLongClickListener {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Log", text))
-                toast("Copied")
+                clipboard.setPrimaryClip(ClipData.newPlainText("MicDebugLog", text))
+                toast("Full Log Copied to Clipboard")
                 true
             }
         }
@@ -204,13 +208,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(20), dp(20), dp(20))
             visibility = View.GONE
         }
-        targetJidInput = createMaterialEditText("Target JID")
-        bodyInput = createMaterialEditText("Message content...").apply { minLines = 3 }
-        sendButton = createMaterialButton("SEND MESSAGE", "#2196F3") { sendMessage() }
+        targetJidInput = createMaterialEditText("Target User JID")
+        bodyInput = createMaterialEditText("Type message...").apply { minLines = 3 }
+        sendButton = createMaterialButton("SEND ENCRYPTED", "#2196F3") { sendMessage() }
         decryptedText = TextView(this).apply {
-            setTextColor(Color.YELLOW)
+            setTextColor(Color.parseColor("#FFEE58"))
             textSize = 12f
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(12), 0, 0)
         }
 
         chatLayout.addView(targetJidInput)
@@ -225,13 +229,17 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             visibility = View.GONE
         }
+        val label = TextView(this).apply { text = "AUDIO INTERCEPTIONS"; setTextColor(Color.GRAY); textSize = 12f; setPadding(dp(4),0,0,dp(8)) }
         audioListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        logsLayout.addView(label)
         logsLayout.addView(ScrollView(this).apply { addView(audioListContainer) })
     }
 
     private fun startCollectors(service: XMPPBrokerService) {
         collectorsJob?.cancel()
         collectorsJob = lifecycleScope.launch {
+
+            // 1. Server Status & Button Logic
             launch { service.isServerRunning.collectLatest { running ->
                 withContext(Dispatchers.Main) {
                     if (running) {
@@ -248,6 +256,20 @@ class MainActivity : AppCompatActivity() {
                 }
             } }
 
+            // 2. Full Log Append & Auto-Scroll
+            launch { service.micDebugLines.collectLatest { lines ->
+                withContext(Dispatchers.Main) {
+                    if (lines.isNotEmpty()) {
+                        // استخدام joinToString لعرض كافة السطور المحفوظة في القائمة (Append Mode)
+                        micDebugText.text = lines.joinToString("\n")
+                        // التمرير التلقائي لآخر سطر تمت إضافته
+                        micDebugScroll.post { micDebugScroll.fullScroll(View.FOCUS_DOWN) }
+                    } else {
+                        micDebugText.text = "Console: Idle. Waiting for trigger..."
+                    }
+                }
+            } }
+
             launch { service.isMicCapturing.collectLatest {
                 micToggleButton.text = if (it) "STOP MIC CAPTURE" else "START MIC CAPTURE"
                 micToggleButton.setBackgroundColor(if (it) Color.parseColor("#D84315") else Color.parseColor("#FF9800"))
@@ -256,13 +278,6 @@ class MainActivity : AppCompatActivity() {
             launch { service.isMicDebugEnabled.collectLatest { enabled ->
                 micDebugToggleButton.text = if (enabled) "DEBUG: ON" else "DEBUG: OFF"
                 micDebugToggleButton.alpha = if (enabled) 1.0f else 0.6f
-            } }
-
-            launch { service.micDebugLines.collectLatest { lines ->
-                withContext(Dispatchers.Main) {
-                    micDebugText.text = if (lines.isEmpty()) "Waiting for activity..." else lines.joinToString("\n")
-                    micDebugScroll.post { micDebugScroll.fullScroll(View.FOCUS_DOWN) }
-                }
             } }
 
             launch { service.audioMessages.collectLatest { renderAudioList(it) } }
@@ -274,6 +289,7 @@ class MainActivity : AppCompatActivity() {
         list.forEach { item ->
             val card = CardView(this).apply {
                 radius = dp(12).toFloat()
+                cardElevation = dp(2).toFloat()
                 setCardBackgroundColor(Color.parseColor("#252525"))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(12)) }
             }
@@ -286,22 +302,26 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
-            info.addView(TextView(this).apply { text = item.sender; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
-            info.addView(TextView(this).apply { text = "${clock.format(Date(item.timestamp))} • ${item.audioDurationMs}ms"; setTextColor(Color.GRAY); textSize = 11f })
+            info.addView(TextView(this).apply { text = item.sender; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; textSize = 15f })
+            info.addView(TextView(this).apply {
+                text = "${clock.format(Date(item.timestamp))} • Duration: ${item.audioDurationMs}ms"
+                setTextColor(Color.parseColor("#90A4AE")); textSize = 11f
+            })
 
             row.addView(info)
             row.addView(Button(this).apply {
-                text = "▶"
+                text = "PLAY"
                 setTextColor(Color.WHITE)
-                setBackgroundColor(Color.TRANSPARENT)
+                textSize = 10f
+                setBackgroundColor(Color.parseColor("#455A64"))
                 setOnClickListener { playAudio(item.audioPath) }
+                layoutParams = LinearLayout.LayoutParams(dp(70), dp(40))
             })
             card.addView(row)
             audioListContainer.addView(card)
         }
     }
 
-    // --- الدالة التي كانت تسبب الخطأ ---
     private fun toggleUiInteractivity(enabled: Boolean) {
         serverToggleButton.isEnabled = enabled
         micToggleButton.isEnabled = enabled
@@ -312,13 +332,16 @@ class MainActivity : AppCompatActivity() {
     // --- UI Helpers ---
     private fun createMaterialButton(txt: String, color: String, clk: () -> Unit) = Button(this).apply {
         text = txt; setTextColor(Color.WHITE)
-        setBackgroundColor(Color.parseColor(color))
+        textSize = 13f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        val gd = GradientDrawable().apply { setColor(Color.parseColor(color)); setCornerRadius(dp(8).toFloat()) }
+        background = gd
         layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { setMargins(0, 0, 0, dp(12)) }
         setOnClickListener { clk() }
     }
 
     private fun createMaterialEditText(h: String) = EditText(this).apply {
-        hint = h; setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+        hint = h; setHintTextColor(Color.parseColor("#616161")); setTextColor(Color.WHITE)
         val gd = GradientDrawable().apply { setColor(Color.parseColor("#2A2A2A")); setCornerRadius(dp(8).toFloat()) }
         background = gd; setPadding(dp(16), dp(16), dp(16), dp(16))
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(16)) }
@@ -327,6 +350,7 @@ class MainActivity : AppCompatActivity() {
     private fun createTabButton(t: String, i: Int) = Button(this).apply {
         text = t; layoutParams = LinearLayout.LayoutParams(0, dp(55), 1f)
         setBackgroundColor(Color.TRANSPARENT); setTextColor(Color.parseColor("#90A4AE"))
+        textSize = 12f; typeface = Typeface.DEFAULT_BOLD
         setOnClickListener { showTab(i) }
     }
 
@@ -352,6 +376,7 @@ class MainActivity : AppCompatActivity() {
     private fun sendMessage() {
         val j = targetJidInput.text.toString()
         val m = bodyInput.text.toString()
+        if (j.isBlank()) { toast("Target JID required"); return }
         lifecycleScope.launch { if (brokerService?.sendMessageToClient(j, m) == true) bodyInput.text.clear() }
     }
 
