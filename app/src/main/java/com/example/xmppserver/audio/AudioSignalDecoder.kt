@@ -161,6 +161,7 @@ class AudioSignalDecoder(
     suspend fun listen(
         record: AudioRecord,
         shouldContinue: () -> Boolean = { true },
+        onPcmChunk: ((ShortArray, Int) -> Unit)? = null,
         onDecoded: (String) -> Unit
     ) {
         val buffer = ShortArray(recommendedReadSizeSamples)
@@ -173,6 +174,7 @@ class AudioSignalDecoder(
                     record.read(buffer, 0, buffer.size)
                 }
                 if (read > 0) {
+                    onPcmChunk?.invoke(buffer, read)
                     val decodedFrames = offerPcm16(buffer, read)
                     for (decoded in decodedFrames) {
                         onDecoded(decoded)

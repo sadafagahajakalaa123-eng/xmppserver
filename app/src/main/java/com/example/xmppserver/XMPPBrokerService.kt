@@ -28,6 +28,8 @@ import com.example.xmppserver.audio.AudioMessageModule
 import com.example.xmppserver.audio.AudioTrackPcmPlayer
 import com.example.xmppserver.audio.AudioSignalDecoder
 import com.example.xmppserver.audio.EncryptedToneAudioSynthesizer
+import com.example.xmppserver.audio.MicSignalAnalyzer
+import com.example.xmppserver.audio.MicSpectrumFrame
 import com.example.xmppserver.data.AccountStore
 import com.example.xmppserver.xmpp.ParsedStanza
 import com.example.xmppserver.xmpp.XmppConstants
@@ -188,6 +190,8 @@ class XMPPBrokerService : VpnService() {
     val isMicDebugEnabled: StateFlow<Boolean> = _isMicDebugEnabled.asStateFlow()
     private val _micDebugLines = MutableStateFlow<List<String>>(emptyList())
     val micDebugLines: StateFlow<List<String>> = _micDebugLines.asStateFlow()
+    private val _micSpectrum = MutableStateFlow(MicSpectrumFrame.EMPTY)
+    val micSpectrum: StateFlow<MicSpectrumFrame> = _micSpectrum.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -589,12 +593,14 @@ class XMPPBrokerService : VpnService() {
         }
 
         val signalDecoder = AudioSignalDecoder { event -> appendMicDebug(event) }
+        val micAnalyzer = MicSignalAnalyzer(MIC_SAMPLE_RATE)
         val captureHandle = signalDecoder.createAudioRecord()
         val recorder = captureHandle.record
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             appendMicDebug("Mic init failed")
             _status.value = "Mic init failed"
+            _micSpectrum.value = MicSpectrumFrame.EMPTY
             stopSelfIfIdle()
             return false
         }
@@ -622,6 +628,11 @@ class XMPPBrokerService : VpnService() {
                 signalDecoder.listen(
                     record = recorder,
                     shouldContinue = { !micStopRequested },
+                    onPcmChunk = { samples, count ->
+                        micAnalyzer.offer(samples, count)?.let { frame ->
+                            _micSpectrum.value = frame
+                        }
+                    },
                     onDecoded = { cipherText ->
                         val normalized = cipherText.trim()
                         if (normalized.isNotEmpty()) {
@@ -641,6 +652,7 @@ class XMPPBrokerService : VpnService() {
                 synchronized(micGuard) {
                     micRecorder = null
                 }
+                _micSpectrum.value = micAnalyzer.reset()
                 _isMicCapturing.value = false
                 micStopRequested = false
                 appendMicDebug("Capture stopped")
@@ -657,6 +669,7 @@ class XMPPBrokerService : VpnService() {
         }
         appendMicDebug("Capture stopping")
         runCatching { recorder?.stop() }
+        _micSpectrum.value = MicSpectrumFrame.EMPTY
         _status.value = "Mic capture stopping..."
     }
 

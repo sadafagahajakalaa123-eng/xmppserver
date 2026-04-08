@@ -28,6 +28,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.xmppserver.audio.AudioMessageEntity
+import com.example.xmppserver.audio.MicSpectrumFrame
 import com.example.xmppserver.util.dp
 import com.example.xmppserver.util.toast
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micToggleButton: Button
     private lateinit var micDebugToggleButton: Button
     private lateinit var manageAccountButton: Button
+    private lateinit var micSpectrumView: SignalSpectrumView
+    private lateinit var micSpectrumStatusText: TextView
     private lateinit var micDebugText: TextView
     private lateinit var micDebugScroll: ScrollView
     private lateinit var audioListContainer: LinearLayout
@@ -155,7 +158,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildControlTab() {
         controlLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
         serverToggleButton = createMaterialButton("START SERVER", "#4CAF50") { toggleServer() }
@@ -168,11 +171,42 @@ class MainActivity : AppCompatActivity() {
             brokerService?.setMicDebugEnabled(!current)
         }
 
+        val spectrumCard = CardView(this).apply {
+            radius = dp(12).toFloat()
+            cardElevation = dp(3).toFloat()
+            setCardBackgroundColor(Color.parseColor("#10181B"))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+        }
+        val spectrumContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        spectrumContainer.addView(TextView(this).apply {
+            text = "LIVE LEVEL (dB / TIME)"
+            setTextColor(Color.parseColor("#B2DFDB"))
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.04f
+        })
+        micSpectrumStatusText = TextView(this).apply {
+            text = "Mic idle - dB history window ~${String.format(Locale.US, "%.1f", SignalSpectrumView.HISTORY_SECONDS)}s"
+            setTextColor(Color.parseColor("#7FA3AD"))
+            textSize = 11f
+            setPadding(0, dp(3), 0, dp(8))
+        }
+        spectrumContainer.addView(micSpectrumStatusText)
+        micSpectrumView = SignalSpectrumView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(86))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        spectrumContainer.addView(micSpectrumView)
+        spectrumCard.addView(spectrumContainer)
+
         // Terminal/Console Card
         val consoleCard = CardView(this).apply {
             radius = dp(12).toFloat()
             setCardBackgroundColor(Color.BLACK)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(250)).apply { topMargin = dp(16) }
+            layoutParams = LinearLayout.LayoutParams(-1, dp(200)).apply { topMargin = dp(8) }
         }
 
         micDebugText = TextView(this).apply {
@@ -199,13 +233,14 @@ class MainActivity : AppCompatActivity() {
         controlLayout.addView(manageAccountButton)
         controlLayout.addView(micToggleButton)
         controlLayout.addView(micDebugToggleButton)
+        controlLayout.addView(spectrumCard)
         controlLayout.addView(consoleCard)
     }
 
     private fun buildChatTab() {
         chatLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             visibility = View.GONE
         }
         targetJidInput = createMaterialEditText("Target User JID")
@@ -226,7 +261,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildLogsTab() {
         logsLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             visibility = View.GONE
         }
         val label = TextView(this).apply { text = "AUDIO INTERCEPTIONS"; setTextColor(Color.GRAY); textSize = 12f; setPadding(dp(4),0,0,dp(8)) }
@@ -273,6 +308,10 @@ class MainActivity : AppCompatActivity() {
             launch { service.isMicCapturing.collectLatest {
                 micToggleButton.text = if (it) "STOP MIC CAPTURE" else "START MIC CAPTURE"
                 micToggleButton.setBackgroundColor(if (it) Color.parseColor("#D84315") else Color.parseColor("#FF9800"))
+                if (!it) {
+                    micSpectrumView.clear()
+                    micSpectrumStatusText.text = "Mic idle - dB history window ~${String.format(Locale.US, "%.1f", SignalSpectrumView.HISTORY_SECONDS)}s"
+                }
             } }
 
             launch { service.isMicDebugEnabled.collectLatest { enabled ->
@@ -280,8 +319,29 @@ class MainActivity : AppCompatActivity() {
                 micDebugToggleButton.alpha = if (enabled) 1.0f else 0.6f
             } }
 
+            launch { service.micSpectrum.collectLatest { frame ->
+                withContext(Dispatchers.Main) {
+                    micSpectrumView.submitFrame(frame)
+                    micSpectrumStatusText.text = formatSpectrumStatus(frame, service.isMicCapturing.value)
+                }
+            } }
+
             launch { service.audioMessages.collectLatest { renderAudioList(it) } }
         }
+    }
+
+    private fun formatSpectrumStatus(frame: MicSpectrumFrame, micCapturing: Boolean): String {
+        if (!micCapturing) return "Mic idle - dB history window ~${String.format(Locale.US, "%.1f", SignalSpectrumView.HISTORY_SECONDS)}s"
+        if (!frame.active) return "Listening... level below display threshold"
+        val rmsDb = (20.0 * kotlin.math.log10(frame.rms.coerceAtLeast(1e-5f).toDouble())).coerceIn(-72.0, 0.0)
+        val peakDb = (20.0 * kotlin.math.log10(frame.peak.coerceAtLeast(1e-5f).toDouble())).coerceIn(-72.0, 0.0)
+        return String.format(
+            Locale.US,
+            "Window %.1fs  RMS %.1f dB  Peak %.1f dB",
+            SignalSpectrumView.HISTORY_SECONDS,
+            rmsDb,
+            peakDb
+        )
     }
 
     private fun renderAudioList(list: List<AudioMessageEntity>) {
@@ -291,11 +351,11 @@ class MainActivity : AppCompatActivity() {
                 radius = dp(12).toFloat()
                 cardElevation = dp(2).toFloat()
                 setCardBackgroundColor(Color.parseColor("#252525"))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(12)) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(8)) }
             }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(16), dp(16), dp(16), dp(16))
+                setPadding(dp(12), dp(12), dp(12), dp(12))
                 gravity = Gravity.CENTER_VERTICAL
             }
             val info = LinearLayout(this).apply {
@@ -315,7 +375,7 @@ class MainActivity : AppCompatActivity() {
                 textSize = 10f
                 setBackgroundColor(Color.parseColor("#455A64"))
                 setOnClickListener { playAudio(item.audioPath) }
-                layoutParams = LinearLayout.LayoutParams(dp(70), dp(40))
+                layoutParams = LinearLayout.LayoutParams(dp(62), dp(34))
             })
             card.addView(row)
             audioListContainer.addView(card)
@@ -332,11 +392,11 @@ class MainActivity : AppCompatActivity() {
     // --- UI Helpers ---
     private fun createMaterialButton(txt: String, color: String, clk: () -> Unit) = Button(this).apply {
         text = txt; setTextColor(Color.WHITE)
-        textSize = 13f
+        textSize = 12f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         val gd = GradientDrawable().apply { setColor(Color.parseColor(color)); setCornerRadius(dp(8).toFloat()) }
         background = gd
-        layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { setMargins(0, 0, 0, dp(12)) }
+        layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { setMargins(0, 0, 0, dp(8)) }
         setOnClickListener { clk() }
     }
 
@@ -344,13 +404,13 @@ class MainActivity : AppCompatActivity() {
         hint = h; setHintTextColor(Color.parseColor("#616161")); setTextColor(Color.WHITE)
         val gd = GradientDrawable().apply { setColor(Color.parseColor("#2A2A2A")); setCornerRadius(dp(8).toFloat()) }
         background = gd; setPadding(dp(16), dp(16), dp(16), dp(16))
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(16)) }
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(12)) }
     }
 
     private fun createTabButton(t: String, i: Int) = Button(this).apply {
-        text = t; layoutParams = LinearLayout.LayoutParams(0, dp(55), 1f)
+        text = t; layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
         setBackgroundColor(Color.TRANSPARENT); setTextColor(Color.parseColor("#90A4AE"))
-        textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+        textSize = 11f; typeface = Typeface.DEFAULT_BOLD
         setOnClickListener { showTab(i) }
     }
 
