@@ -7,18 +7,31 @@ import java.io.FileOutputStream
 
 class EncryptedToneAudioSynthesizer {
 
+    data class Pcm16Mono(
+        val sampleRate: Int,
+        val samples: ShortArray
+    )
+
     private val encoder = AudioSignalEncoder()
     private val decoder = AudioSignalDecoder()
 
     suspend fun synthesizeToWavFromCipher(cipherText: String, outputFile: File): Long {
+        val pcm = synthesizeToPcm16FromCipher(cipherText)
+        outputFile.parentFile?.mkdirs()
+        return withContext(Dispatchers.IO) {
+            writeWav(outputFile, pcm.samples, pcm.sampleRate)
+            (pcm.samples.size * 1000L) / pcm.sampleRate
+        }
+    }
+
+    suspend fun synthesizeToPcm16FromCipher(cipherText: String): Pcm16Mono {
         val payload = cipherText.trim()
         require(payload.isNotEmpty()) { "Cipher text cannot be empty" }
-        outputFile.parentFile?.mkdirs()
-
-        return withContext(Dispatchers.IO) {
-            val pcm = encoder.encode(payload)
-            writeWav(outputFile, pcm, AudioSignalEncoder.DEFAULT_SAMPLE_RATE)
-            (pcm.size * 1000L) / AudioSignalEncoder.DEFAULT_SAMPLE_RATE
+        return withContext(Dispatchers.Default) {
+            Pcm16Mono(
+                sampleRate = AudioSignalEncoder.DEFAULT_SAMPLE_RATE,
+                samples = encoder.encode(payload)
+            )
         }
     }
 
@@ -33,6 +46,14 @@ class EncryptedToneAudioSynthesizer {
     suspend fun decodeCipherFromPcm16Mono(samples: ShortArray, sampleRate: Int): String? {
         return withContext(Dispatchers.Default) {
             decoder.decodePcm16Mono(samples, sampleRate)
+        }
+    }
+
+    suspend fun readPcm16Mono(audioFile: File): Pcm16Mono? {
+        if (!audioFile.exists() || !audioFile.isFile) return null
+        return withContext(Dispatchers.IO) {
+            val parsed = parseWavPcm16Mono(audioFile) ?: return@withContext null
+            Pcm16Mono(parsed.sampleRate, parsed.samples)
         }
     }
 

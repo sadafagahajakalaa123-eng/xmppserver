@@ -9,8 +9,9 @@ internal object AudioSignalProtocol {
     const val SYNC_MS = 10
     const val SYNC_START_HZ = 2_200.0
     const val SYNC_END_HZ = 2_800.0
+    const val SYNC_GUARD_MS = 5
     const val EOT_FREQ_HZ = 1_000.0
-    const val EOT_MS = 20
+    const val EOT_MS = 30
     const val BANDPASS_LOW_HZ = 1_200.0
     const val BANDPASS_HIGH_HZ = 3_800.0
     const val MAX_PAYLOAD_BYTES = 4_096

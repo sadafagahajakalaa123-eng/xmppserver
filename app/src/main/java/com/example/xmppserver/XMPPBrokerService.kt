@@ -7,14 +7,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.VpnService
 import android.os.Binder
@@ -27,7 +25,9 @@ import androidx.annotation.RequiresPermission
 import androidx.core.app.NotificationCompat
 import com.example.xmppserver.audio.AudioMessageEntity
 import com.example.xmppserver.audio.AudioMessageModule
+import com.example.xmppserver.audio.AudioTrackPcmPlayer
 import com.example.xmppserver.audio.AudioSignalDecoder
+import com.example.xmppserver.audio.EncryptedToneAudioSynthesizer
 import com.example.xmppserver.data.AccountStore
 import com.example.xmppserver.xmpp.ParsedStanza
 import com.example.xmppserver.xmpp.XmppConstants
@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -93,6 +94,7 @@ class XMPPBrokerService : VpnService() {
         private const val TLS_KEYSTORE_ASSET_PATH = "tls/server_keystore.p12"
         private const val MIC_SAMPLE_RATE = AudioSignalDecoder.DEFAULT_SAMPLE_RATE
         private const val ACTION_STOP_BROKER = "com.example.xmppserver.action.STOP_BROKER"
+        private const val ENCRYPTED_PLAYBACK_GAP_MS = 60L
 
     }
 
@@ -111,6 +113,8 @@ class XMPPBrokerService : VpnService() {
     private val vpnGuard = Any()
     private val playbackGuard = Any()
     private val playbackQueue = ArrayDeque<String>()
+    private val encryptedTonePlayer = AudioTrackPcmPlayer()
+    private val encryptedToneSynthesizer = EncryptedToneAudioSynthesizer()
 
     @Volatile
     private var serverSocketStartTls: ServerSocket? = null
@@ -139,10 +143,10 @@ class XMPPBrokerService : VpnService() {
     private var vpnDrainJob: Job? = null
 
     @Volatile
-    private var playbackPlayer: MediaPlayer? = null
+    private var isPlayingEncryptedAudio = false
 
     @Volatile
-    private var isPlayingEncryptedAudio = false
+    private var playbackJob: Job? = null
 
     private val micGuard = Any()
 
@@ -241,6 +245,7 @@ class XMPPBrokerService : VpnService() {
         stopInternalVpn()
         stopServer()
         audioMessageModule.shutdownNow()
+        encryptedToneSynthesizer.shutdownNow()
         stopEncryptedAudioPlayback()
         stopMicCapture()
         micJob?.cancel()
@@ -1921,77 +1926,67 @@ class XMPPBrokerService : VpnService() {
     }
 
     private fun enqueueEncryptedAudio(path: String) {
-        serviceScope.launch(Dispatchers.Main) {
-            synchronized(playbackGuard) {
-                playbackQueue.addLast(path)
-                if (!isPlayingEncryptedAudio) {
-                    playNextEncryptedAudioLocked()
-                }
+        synchronized(playbackGuard) {
+            playbackQueue.addLast(path)
+            if (playbackJob?.isActive == true) {
+                return
             }
+            playbackJob = serviceScope.launch(Dispatchers.IO) { drainEncryptedAudioQueue() }
         }
     }
 
-    private fun playNextEncryptedAudioLocked() {
-        val next = playbackQueue.poll()
-        if (next == null) {
-            isPlayingEncryptedAudio = false
-            return
-        }
-        stopEncryptedAudioPlaybackLocked()
-        isPlayingEncryptedAudio = true
-        maximizeMediaVolume()
+    private suspend fun drainEncryptedAudioQueue() {
         try {
-            playbackPlayer = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                setVolume(1.0f, 1.0f)
-                this.setDataSource(next)
-                setOnCompletionListener { handleEncryptedAudioComplete() }
-                setOnErrorListener { _, _, _ ->
-                    handleEncryptedAudioComplete()
-                    true
+            while (currentCoroutineContext().isActive) {
+                val next = synchronized(playbackGuard) {
+                    val queued = playbackQueue.poll()
+                    if (queued == null) {
+                        isPlayingEncryptedAudio = false
+                        null
+                    } else {
+                        isPlayingEncryptedAudio = true
+                        queued
+                    }
+                } ?: return
+
+                maximizeMediaVolume()
+                val played = runCatching { playEncryptedAudioFile(next) }
+                    .onFailure { Log.w(TAG, "Failed to play encrypted audio $next", it) }
+                    .getOrDefault(false)
+                if (!played) {
+                    Log.w(TAG, "Encrypted audio playback ended early for $next")
                 }
-                prepare()
-                start()
+
+                if (currentCoroutineContext().isActive) {
+                    delay(ENCRYPTED_PLAYBACK_GAP_MS)
+                }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to play encrypted audio", e)
-            stopEncryptedAudioPlaybackLocked()
-            playNextEncryptedAudioLocked()
+        } finally {
+            encryptedTonePlayer.stop()
+            synchronized(playbackGuard) {
+                isPlayingEncryptedAudio = false
+                if (playbackQueue.isEmpty()) {
+                    playbackJob = null
+                }
+            }
         }
     }
 
-    private fun handleEncryptedAudioComplete() {
-        serviceScope.launch(Dispatchers.Main) {
-            synchronized(playbackGuard) {
-                stopEncryptedAudioPlaybackLocked()
-                playNextEncryptedAudioLocked()
-            }
-        }
+    private suspend fun playEncryptedAudioFile(path: String): Boolean {
+        val pcm = encryptedToneSynthesizer.readPcm16Mono(File(path)) ?: return false
+        return encryptedTonePlayer.playBlocking(pcm.samples, pcm.sampleRate)
     }
 
     private fun stopEncryptedAudioPlayback() {
-        synchronized(playbackGuard) {
+        val activeJob = synchronized(playbackGuard) {
             playbackQueue.clear()
-            stopEncryptedAudioPlaybackLocked()
             isPlayingEncryptedAudio = false
+            val job = playbackJob
+            playbackJob = null
+            job
         }
-    }
-
-    private fun stopEncryptedAudioPlaybackLocked() {
-        try {
-            playbackPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            playbackPlayer?.release()
-        } catch (_: Exception) {
-        }
-        playbackPlayer = null
+        activeJob?.cancel()
+        encryptedTonePlayer.stop()
     }
 
     private suspend fun handleAudioListRequest(session: ClientSession, stanza: ParsedStanza.AudioListRequest): Boolean {

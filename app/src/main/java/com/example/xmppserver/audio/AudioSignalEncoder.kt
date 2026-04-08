@@ -10,7 +10,7 @@ class AudioSignalEncoder(
 
     companion object {
         const val DEFAULT_SAMPLE_RATE: Int = AudioSignalProtocol.SAMPLE_RATE
-        private const val TRAILING_SILENCE_MS = 60
+        private const val TRAILING_SILENCE_MS = 100
     }
 
     fun encode(text: String): ShortArray {
@@ -22,10 +22,11 @@ class AudioSignalEncoder(
         val frame = AudioSignalProtocol.buildFrame(payload)
         val wakeSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
         val syncSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
+        val syncGuardSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_GUARD_MS, sampleRate)
         val symbolSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYMBOL_MS, sampleRate)
         val eotSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.EOT_MS, sampleRate)
         val trailingSilenceSamples = AudioSignalProtocol.msToSamples(TRAILING_SILENCE_MS, sampleRate)
-        val totalSamples = wakeSamples + syncSamples + eotSamples + trailingSilenceSamples +
+        val totalSamples = wakeSamples + syncSamples + syncGuardSamples + eotSamples + trailingSilenceSamples +
             (frame.size * 2 * symbolSamples)
         val pcm = ShortArray(totalSamples)
 
@@ -42,6 +43,11 @@ class AudioSignalEncoder(
             sampleCount = syncSamples,
             startHz = AudioSignalProtocol.SYNC_START_HZ,
             endHz = AudioSignalProtocol.SYNC_END_HZ
+        )
+        cursor = appendSilence(
+            destination = pcm,
+            startIndex = cursor,
+            sampleCount = syncGuardSamples
         )
 
         for (byte in frame) {
