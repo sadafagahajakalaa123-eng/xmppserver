@@ -26,6 +26,12 @@ class AudioSignalDecoder(
         private const val EOT_THRESHOLD = 0.11
         private const val SYMBOL_THRESHOLD = 0.10
         private const val SYMBOL_SEPARATION_RATIO = 1.12
+        private const val MIN_ADAPTIVE_SYMBOL_THRESHOLD = 0.075
+        private const val MIN_ADAPTIVE_SYMBOL_RATIO = 1.06
+        private const val ADAPTIVE_SYMBOL_SCORE_ALPHA = 0.12
+        private const val ADAPTIVE_SYMBOL_RATIO_ALPHA = 0.12
+        private const val ADAPTIVE_SYMBOL_SCORE_FACTOR = 0.42
+        private const val ADAPTIVE_SYMBOL_RATIO_FACTOR = 0.95
         private const val SYNC_WAIT_THRESHOLD = 0.19
         private const val SYNC_THRESHOLD = 0.22
         private const val MAX_SYNC_WAIT_EXTENSIONS = 2
@@ -121,6 +127,8 @@ class AudioSignalDecoder(
     private var syncWaitExtensions = 0
     private var totalSamplesFed = 0L
     private var autoPaddedEot = false
+    private var adaptiveAcceptedSymbolScore = Double.NaN
+    private var adaptiveAcceptedSymbolRatio = Double.NaN
     private val symbolScoreCache = HashMap<Int, SymbolWindowScores?>()
 
     data class AudioCaptureHandle(
@@ -142,6 +150,8 @@ class AudioSignalDecoder(
         syncWaitExtensions = 0
         totalSamplesFed = 0L
         autoPaddedEot = false
+        adaptiveAcceptedSymbolScore = Double.NaN
+        adaptiveAcceptedSymbolRatio = Double.NaN
         frameSize = 0
         symbolScoreCache.clear()
         sampleBuffer.clear()
@@ -590,10 +600,13 @@ class AudioSignalDecoder(
         }
 
         candidate ?: return null
-        if (candidate.bestScore < SYMBOL_THRESHOLD) return null
+        val adaptiveScoreThreshold = currentAdaptiveSymbolScoreThreshold()
+        if (candidate.bestScore < adaptiveScoreThreshold) return null
         val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
         val ratio = candidate.bestScore / (second + 1e-9)
-        if (ratio < SYMBOL_SEPARATION_RATIO) return null
+        val adaptiveRatioThreshold = currentAdaptiveSymbolRatioThreshold()
+        if (ratio < adaptiveRatioThreshold) return null
+        updateAdaptiveSymbolThresholds(candidate.bestScore, ratio)
         return SymbolDetection(candidate.value, candidate.nextCursor)
     }
 
@@ -684,10 +697,39 @@ class AudioSignalDecoder(
 
     private fun isUsableSymbolTimingCandidate(candidate: SymbolTimingCandidate?): Boolean {
         candidate ?: return false
-        if (candidate.bestScore < SYMBOL_THRESHOLD) return false
+        if (candidate.bestScore < currentAdaptiveSymbolScoreThreshold()) return false
         val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
         val ratio = candidate.bestScore / (second + 1e-9)
-        return ratio >= SYMBOL_SEPARATION_RATIO
+        return ratio >= currentAdaptiveSymbolRatioThreshold()
+    }
+
+    private fun currentAdaptiveSymbolScoreThreshold(): Double {
+        if (!adaptiveAcceptedSymbolScore.isFinite()) return SYMBOL_THRESHOLD
+        val adaptiveThreshold = adaptiveAcceptedSymbolScore * ADAPTIVE_SYMBOL_SCORE_FACTOR
+        return adaptiveThreshold.coerceIn(MIN_ADAPTIVE_SYMBOL_THRESHOLD, SYMBOL_THRESHOLD)
+    }
+
+    private fun currentAdaptiveSymbolRatioThreshold(): Double {
+        if (!adaptiveAcceptedSymbolRatio.isFinite()) return SYMBOL_SEPARATION_RATIO
+        val adaptiveRatio = adaptiveAcceptedSymbolRatio * ADAPTIVE_SYMBOL_RATIO_FACTOR
+        return adaptiveRatio.coerceIn(MIN_ADAPTIVE_SYMBOL_RATIO, SYMBOL_SEPARATION_RATIO)
+    }
+
+    private fun updateAdaptiveSymbolThresholds(bestScore: Double, ratio: Double) {
+        adaptiveAcceptedSymbolScore = if (adaptiveAcceptedSymbolScore.isFinite()) {
+            lerp(adaptiveAcceptedSymbolScore, bestScore, ADAPTIVE_SYMBOL_SCORE_ALPHA)
+        } else {
+            bestScore
+        }
+        adaptiveAcceptedSymbolRatio = if (adaptiveAcceptedSymbolRatio.isFinite()) {
+            lerp(adaptiveAcceptedSymbolRatio, ratio, ADAPTIVE_SYMBOL_RATIO_ALPHA)
+        } else {
+            ratio
+        }
+    }
+
+    private fun lerp(current: Double, target: Double, alpha: Double): Double {
+        return current + (target - current) * alpha
     }
 
     private fun locateFrameStart(estimatedCursor: Int): Int? {

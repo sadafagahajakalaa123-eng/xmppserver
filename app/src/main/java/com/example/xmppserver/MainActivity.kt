@@ -422,7 +422,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleServer() {
         val s = brokerService ?: return
-        if (s.isServerRunning.value) s.stopBrokerServer() else {
+        if (s.isServerRunning.value) 
+        {
+            s.stopBrokerServer() 
+            s.stopInternalVpn()
+        }
+        else {
             val vpn = VpnService.prepare(this)
             if (vpn != null) vpnPermissionLauncher.launch(vpn) else startServerAndVpn(s)
         }
