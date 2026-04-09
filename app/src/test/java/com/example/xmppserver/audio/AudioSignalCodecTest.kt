@@ -20,6 +20,31 @@ class AudioSignalCodecTest {
     }
 
     @Test
+    fun roundTripsWithInvertedPolarity() {
+        val payload = """{"v":1,"s":"alice","r":"bob","b":"inverted"}"""
+
+        val pcm = AudioSignalEncoder().encode(payload)
+        val inverted = ShortArray(pcm.size) { index -> (-pcm[index].toInt()).toShort() }
+        val decoded = AudioSignalDecoder().decodePcm16Mono(inverted)
+
+        assertEquals(payload, decoded)
+    }
+
+    @Test
+    fun roundTripsWithHeavilyClippedWaveform() {
+        val payload = """{"v":1,"s":"alice","r":"bob","b":"clipped"}"""
+
+        val pcm = AudioSignalEncoder().encode(payload)
+        val clippedLimit = (Short.MAX_VALUE * 0.18f).toInt()
+        val clipped = ShortArray(pcm.size) { index ->
+            pcm[index].toInt().coerceIn(-clippedLimit, clippedLimit).toShort()
+        }
+        val decoded = AudioSignalDecoder().decodePcm16Mono(clipped)
+
+        assertEquals(payload, decoded)
+    }
+
+    @Test
     fun validatesFrameUsingExplicitFrameSize() {
         val payload = "codec-test".toByteArray(Charsets.UTF_8)
         val frame = AudioSignalProtocol.buildFrame(payload)
