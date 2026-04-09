@@ -60,6 +60,14 @@ class AudioSignalDecoder(
         val secondScore: Double
     )
 
+    private data class SymbolTimingCandidate(
+        val offset: Int,
+        val value: Int,
+        val bestScore: Double,
+        val secondScore: Double,
+        val nextCursor: Int
+    )
+
     private val wakeSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
     private val wakeHalfSamples = (wakeSamples / 2).coerceAtLeast(1)
     private val syncSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
@@ -81,6 +89,8 @@ class AudioSignalDecoder(
     private val eotSearchBacktrackSamples = maxOf(symbolSamples * 2, eotSamples)
     private val jitterSamples = (symbolSamples / 2).coerceAtLeast(1)
     private val jitterStepSamples = (symbolSamples / 16).coerceAtLeast(1)
+    private val coarseJitterStepSamples = (jitterStepSamples * 4).coerceAtLeast(jitterStepSamples)
+    private val coarseRefineRadiusSamples = coarseJitterStepSamples
     private val syncReference = buildSyncReference()
     private val syncReferenceEnergy = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
     private val syncReferenceCompressed = DoubleArray(syncReference.size) { index ->
@@ -568,31 +578,23 @@ class AudioSignalDecoder(
     }
 
     private fun decodeNibbleAt(expectedCursor: Int): SymbolDetection? {
-        var bestValue = -1
-        var bestScore = Double.NEGATIVE_INFINITY
-        var bestSecond = Double.NEGATIVE_INFINITY
-        var bestNextCursor = expectedCursor + symbolSamples
-
-        var offset = -jitterSamples
-        while (offset <= jitterSamples) {
-            val start = expectedCursor + offset
-            if (start >= 0 && start + symbolSamples <= sampleBuffer.size) {
-                val scores = symbolScoreCache.getOrPut(start) { computeSymbolWindowScores(start) }
-                if (scores != null && scores.bestScore > bestScore) {
-                    bestScore = scores.bestScore
-                    bestSecond = scores.secondScore
-                    bestValue = scores.bestValue
-                    bestNextCursor = start + symbolSamples
-                }
-            }
-            offset += jitterStepSamples
+        val coarseCandidate = coarseScanSymbolTiming(expectedCursor)
+        var candidate = coarseCandidate?.let { refineSymbolTiming(expectedCursor, it.offset) } ?: coarseCandidate
+        if (!isUsableSymbolTimingCandidate(candidate)) {
+            candidate = scanSymbolTimingRange(
+                expectedCursor = expectedCursor,
+                offsetStart = -jitterSamples,
+                offsetEnd = jitterSamples,
+                offsetStep = jitterStepSamples
+            )
         }
 
-        if (bestValue < 0 || bestScore < SYMBOL_THRESHOLD) return null
-        val second = if (bestSecond.isFinite()) bestSecond else 0.0
-        val ratio = bestScore / (second + 1e-9)
+        candidate ?: return null
+        if (candidate.bestScore < SYMBOL_THRESHOLD) return null
+        val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
+        val ratio = candidate.bestScore / (second + 1e-9)
         if (ratio < SYMBOL_SEPARATION_RATIO) return null
-        return SymbolDetection(bestValue, bestNextCursor)
+        return SymbolDetection(candidate.value, candidate.nextCursor)
     }
 
     private fun computeSymbolWindowScores(start: Int): SymbolWindowScores? {
@@ -618,6 +620,74 @@ class AudioSignalDecoder(
             bestScore = localBest,
             secondScore = localSecond
         )
+    }
+
+    private fun coarseScanSymbolTiming(expectedCursor: Int): SymbolTimingCandidate? {
+        var best: SymbolTimingCandidate? = evaluateSymbolTimingOffset(expectedCursor, 0)
+        var delta = coarseJitterStepSamples
+        while (delta <= jitterSamples) {
+            best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor, -delta))
+            best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor, delta))
+            delta += coarseJitterStepSamples
+        }
+        return best
+    }
+
+    private fun refineSymbolTiming(expectedCursor: Int, coarseOffset: Int): SymbolTimingCandidate? {
+        val offsetStart = (coarseOffset - coarseRefineRadiusSamples).coerceAtLeast(-jitterSamples)
+        val offsetEnd = (coarseOffset + coarseRefineRadiusSamples).coerceAtMost(jitterSamples)
+        return scanSymbolTimingRange(
+            expectedCursor = expectedCursor,
+            offsetStart = offsetStart,
+            offsetEnd = offsetEnd,
+            offsetStep = jitterStepSamples
+        )
+    }
+
+    private fun scanSymbolTimingRange(
+        expectedCursor: Int,
+        offsetStart: Int,
+        offsetEnd: Int,
+        offsetStep: Int
+    ): SymbolTimingCandidate? {
+        if (offsetStep <= 0) return null
+        var best: SymbolTimingCandidate? = null
+        var offset = offsetStart
+        while (offset <= offsetEnd) {
+            best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor, offset))
+            offset += offsetStep
+        }
+        return best
+    }
+
+    private fun evaluateSymbolTimingOffset(expectedCursor: Int, offset: Int): SymbolTimingCandidate? {
+        val start = expectedCursor + offset
+        if (start < 0 || start + symbolSamples > sampleBuffer.size) return null
+        val scores = symbolScoreCache.getOrPut(start) { computeSymbolWindowScores(start) } ?: return null
+        return SymbolTimingCandidate(
+            offset = offset,
+            value = scores.bestValue,
+            bestScore = scores.bestScore,
+            secondScore = scores.secondScore,
+            nextCursor = start + symbolSamples
+        )
+    }
+
+    private fun selectBetterSymbolCandidate(
+        current: SymbolTimingCandidate?,
+        candidate: SymbolTimingCandidate?
+    ): SymbolTimingCandidate? {
+        if (candidate == null) return current
+        if (current == null) return candidate
+        return if (candidate.bestScore > current.bestScore) candidate else current
+    }
+
+    private fun isUsableSymbolTimingCandidate(candidate: SymbolTimingCandidate?): Boolean {
+        candidate ?: return false
+        if (candidate.bestScore < SYMBOL_THRESHOLD) return false
+        val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
+        val ratio = candidate.bestScore / (second + 1e-9)
+        return ratio >= SYMBOL_SEPARATION_RATIO
     }
 
     private fun locateFrameStart(estimatedCursor: Int): Int? {
