@@ -32,6 +32,8 @@ class AudioSignalDecoder(
         private const val ADAPTIVE_SYMBOL_RATIO_ALPHA = 0.12
         private const val ADAPTIVE_SYMBOL_SCORE_FACTOR = 0.42
         private const val ADAPTIVE_SYMBOL_RATIO_FACTOR = 0.95
+        private const val ADAPTIVE_SYMBOL_LOG_SCORE_DELTA = 0.004
+        private const val ADAPTIVE_SYMBOL_LOG_RATIO_DELTA = 0.008
         private const val SYNC_WAIT_THRESHOLD = 0.19
         private const val SYNC_THRESHOLD = 0.22
         private const val MAX_SYNC_WAIT_EXTENSIONS = 2
@@ -129,6 +131,8 @@ class AudioSignalDecoder(
     private var autoPaddedEot = false
     private var adaptiveAcceptedSymbolScore = Double.NaN
     private var adaptiveAcceptedSymbolRatio = Double.NaN
+    private var lastLoggedAdaptiveSymbolThreshold = Double.NaN
+    private var lastLoggedAdaptiveSymbolRatio = Double.NaN
     private val symbolScoreCache = HashMap<Int, SymbolWindowScores?>()
 
     data class AudioCaptureHandle(
@@ -152,6 +156,8 @@ class AudioSignalDecoder(
         autoPaddedEot = false
         adaptiveAcceptedSymbolScore = Double.NaN
         adaptiveAcceptedSymbolRatio = Double.NaN
+        lastLoggedAdaptiveSymbolThreshold = Double.NaN
+        lastLoggedAdaptiveSymbolRatio = Double.NaN
         frameSize = 0
         symbolScoreCache.clear()
         sampleBuffer.clear()
@@ -726,10 +732,30 @@ class AudioSignalDecoder(
         } else {
             ratio
         }
+        emitAdaptiveSymbolDebugIfNeeded()
     }
 
     private fun lerp(current: Double, target: Double, alpha: Double): Double {
         return current + (target - current) * alpha
+    }
+
+    private fun emitAdaptiveSymbolDebugIfNeeded() {
+        val scoreThreshold = currentAdaptiveSymbolScoreThreshold()
+        val ratioThreshold = currentAdaptiveSymbolRatioThreshold()
+        if (!scoreThreshold.isFinite() || !ratioThreshold.isFinite()) return
+
+        val shouldLog = !lastLoggedAdaptiveSymbolThreshold.isFinite() ||
+            abs(scoreThreshold - lastLoggedAdaptiveSymbolThreshold) >= ADAPTIVE_SYMBOL_LOG_SCORE_DELTA ||
+            !lastLoggedAdaptiveSymbolRatio.isFinite() ||
+            abs(ratioThreshold - lastLoggedAdaptiveSymbolRatio) >= ADAPTIVE_SYMBOL_LOG_RATIO_DELTA
+
+        if (!shouldLog) return
+
+        emitDebug(
+            "Symbol adapt threshold=${formatCorrelation(scoreThreshold)} ratio=${formatRatio(ratioThreshold)}"
+        )
+        lastLoggedAdaptiveSymbolThreshold = scoreThreshold
+        lastLoggedAdaptiveSymbolRatio = ratioThreshold
     }
 
     private fun locateFrameStart(estimatedCursor: Int): Int? {
@@ -982,6 +1008,11 @@ class AudioSignalDecoder(
     private fun formatCorrelation(value: Double): String {
         if (!value.isFinite()) return "n/a"
         return String.format(Locale.US, "%.4f", value)
+    }
+
+    private fun formatRatio(value: Double): String {
+        if (!value.isFinite()) return "n/a"
+        return String.format(Locale.US, "%.3f", value)
     }
 
     private fun formatEnergy(value: Double): String {
