@@ -640,6 +640,9 @@ class XMPPBrokerService : VpnService() {
                         }
                     }
                 )
+                if (!micStopRequested) {
+                    appendMicDebug("Capture loop ended without stop request")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Mic capture failed", e)
                 appendMicDebug("Capture failed: ${e.javaClass.simpleName}")
@@ -704,12 +707,17 @@ class XMPPBrokerService : VpnService() {
     private suspend fun handleDecodedMicCipherText(cipherText: String) {
         val decoded = audioMessageModule.decodeCipherText(cipherText)
         if (decoded == null) {
-            appendMicDebug("Payload decode failed")
+            appendMicDebug("Payload decode failed: ${audioMessageModule.diagnoseCipherText(cipherText)}")
+            appendMicDebug(
+                "Cipher text stats len=${cipherText.length} preview=${previewMicDebugText(cipherText)}"
+            )
             _status.value = "Mic decode failed"
             Log.w(TAG, "Mic decode failed: CRC/cipher validation failed")
             return
         }
-        appendMicDebug("Payload decrypted")
+        appendMicDebug(
+            "Payload decrypted s=${decoded.sender.length} r=${decoded.receiver.length} b=${decoded.body.length}"
+        )
         handleDecodedMicMessage(decoded)
     }
 
@@ -719,7 +727,7 @@ class XMPPBrokerService : VpnService() {
         val body = decoded.body.trim()
         Log.i(TAG, "Mic decode result sender=$sender receiver=$receiver body=$body")
         if (sender.isEmpty() || receiver.isEmpty() || body.isEmpty()) {
-            appendMicDebug("Message incomplete")
+            appendMicDebug("Message incomplete s=${sender.length} r=${receiver.length} b=${body.length}")
             _status.value = "Mic decode incomplete"
             return
         }
@@ -730,6 +738,12 @@ class XMPPBrokerService : VpnService() {
         } else {
             "No connected client for $receiver"
         }
+    }
+
+    private fun previewMicDebugText(value: String, limit: Int = 56): String {
+        val sanitized = value.replace('\n', ' ').replace('\r', ' ').trim()
+        if (sanitized.length <= limit) return sanitized
+        return sanitized.take(limit) + "..."
     }
 
     private fun decodeAudioFileToPcm16Mono(file: File): ShortArray? {

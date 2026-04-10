@@ -140,6 +140,32 @@ class AudioMessageModule(
         return payload.toDecodedAudioMessage()
     }
 
+    fun diagnoseCipherText(cipherText: String): String {
+        val payload = cipherText.trim()
+        if (payload.isEmpty()) return "empty payload"
+        return try {
+            val obj = JSONObject(payload)
+            val version = obj.optInt("v", 0)
+            if (version != 1) {
+                return "payload version invalid v=$version"
+            }
+            val sender = obj.optString("s", obj.optString("sender", ""))
+            val receiver = obj.optString("r", obj.optString("receiver", ""))
+            val body = obj.optString("b", obj.optString("body", ""))
+            val issues = mutableListOf<String>()
+            if (sender.isBlank()) issues += "sender missing"
+            if (receiver.isBlank()) issues += "receiver missing"
+            if (body.isBlank()) issues += "body empty"
+            if (issues.isNotEmpty()) {
+                issues.joinToString(", ")
+            } else {
+                "payload parsed"
+            }
+        } catch (_: Exception) {
+            "payload JSON malformed len=${payload.length} preview=${previewForDebug(payload)}"
+        }
+    }
+
     private fun AudioPayload.toDecodedAudioMessage(): DecodedAudioMessage {
         return DecodedAudioMessage(
             sender = sender + "@" + "localhost",
@@ -281,6 +307,12 @@ class AudioMessageModule(
     private fun decodePayloadFromCipherText(cipherText: String): AudioPayload? {
         val payload = cipherText //crypto.decrypt(cipherText) ?: return null
         return parsePayload(payload)
+    }
+
+    private fun previewForDebug(value: String, limit: Int = 48): String {
+        val sanitized = value.replace('\n', ' ').replace('\r', ' ').trim()
+        if (sanitized.length <= limit) return sanitized
+        return sanitized.take(limit) + "..."
     }
 
     private fun parseAudioFileMeta(file: File): AudioFileMeta? {
