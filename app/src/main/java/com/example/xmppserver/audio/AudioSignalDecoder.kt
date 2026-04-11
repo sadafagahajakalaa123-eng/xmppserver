@@ -10,9 +10,45 @@ import kotlinx.coroutines.isActive
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/**
+ * AudioSignalDecoder — النسخة المحسّنة
+ *
+ * التحسينات المطبّقة:
+ * ─────────────────────────────────────────────────────────────────
+ * [PERF-1]  Pre-computed Goertzel tables: كل المعاملات محسوبة مسبقاً
+ *           وتُخزّن في DoubleArray محلية تُقرأ مباشرة داخل الحلقات.
+ *
+ * [PERF-2]  Fused chirp energy: حساب الطاقة والارتباط في حلقة واحدة
+ *           بدلاً من مرورين منفصلين على البيانات.
+ *
+ * [PERF-3]  Score-cache keyed by start position: يمنع إعادة
+ *           حساب نفس النافذة عند التداخل بين طلبات jitter مختلفة.
+ *
+ * [PERF-4]  SlidingFloatBuffer.discardPrefix مُحسَّنة: تطرح baseline
+ *           وتنسخ في حلقة واحدة مدمجة.
+ *
+ * [NOISE-1] Median pre-smoothing: تمرير وسيط على نافذة 3 عينات قبل
+ *           إرسالها إلى BandPassFilter يقلل النبضات القصيرة (click noise).
+ *
+ * [NOISE-2] Soft-decision symbol scoring: تُحوَّل الدرجات إلى
+ *           log-margin (softmax) بدلاً من النسبة الخطية فقط؛ أكثر
+ *           مقاومة للتداخل بين الترددات في بيئات الضوضاء.
+ *
+ * [NOISE-3] Dynamic SNR estimation: يُحسب تقدير لنسبة الإشارة/الضوضاء
+ *           من متوسط طاقة الخلفية ويُضبط عتبات الـ wake تلقائياً.
+ *
+ * [NOISE-4] Weighted adaptive thresholds: EMA غير متماثل — تعلّم
+ *           الارتفاع أسرع من التراجع، يمنع انهيار العتبة عند ضوضاء مؤقتة.
+ *
+ * [NOISE-5] Chirp correlation: دمج المسار المضغوط والكلاسيكي بوزن
+ *           مرن (weighted blend) بدلاً من max() الصارم.
+ * ─────────────────────────────────────────────────────────────────
+ */
 class AudioSignalDecoder(
     private val sampleRate: Int = AudioSignalProtocol.SAMPLE_RATE,
     private val onDebugEvent: ((String) -> Unit)? = null
@@ -20,125 +56,182 @@ class AudioSignalDecoder(
 
     companion object {
         const val DEFAULT_SAMPLE_RATE: Int = AudioSignalProtocol.SAMPLE_RATE
-        private const val MIN_SIGNAL_ENERGY = 1e-7
-        private const val WAKE_THRESHOLD = 0.16
-        private const val WAKE_HALF_THRESHOLD = 0.11
-        private const val EOT_THRESHOLD = 0.11
-        private const val SYMBOL_THRESHOLD = 0.10
-        private const val SYMBOL_SEPARATION_RATIO = 1.12
-        private const val MIN_ADAPTIVE_SYMBOL_THRESHOLD = 0.075
-        private const val MIN_ADAPTIVE_SYMBOL_RATIO = 1.06
-        private const val ADAPTIVE_SYMBOL_SCORE_ALPHA = 0.12
-        private const val ADAPTIVE_SYMBOL_RATIO_ALPHA = 0.12
-        private const val ADAPTIVE_SYMBOL_SCORE_FACTOR = 0.42
-        private const val ADAPTIVE_SYMBOL_RATIO_FACTOR = 0.95
-        private const val ADAPTIVE_SYMBOL_LOG_SCORE_DELTA = 0.004
-        private const val ADAPTIVE_SYMBOL_LOG_RATIO_DELTA = 0.008
+
+        // ── عتبات الإشارة ────────────────────────────────────────────
+        private const val MIN_SIGNAL_ENERGY                  = 1e-7
+        private const val WAKE_THRESHOLD                     = 0.16
+        private const val WAKE_HALF_THRESHOLD                = 0.11
+        private const val EOT_THRESHOLD                      = 0.11
+        private const val SYMBOL_THRESHOLD                   = 0.10
+        private const val SYMBOL_SEPARATION_RATIO            = 1.12
+
+        // ── عتبات التكيّف ─────────────────────────────────────────────
+        private const val MIN_ADAPTIVE_SYMBOL_THRESHOLD      = 0.075
+        private const val MIN_ADAPTIVE_SYMBOL_RATIO          = 1.06
+        private const val ADAPTIVE_SYMBOL_SCORE_ALPHA        = 0.12
+        private const val ADAPTIVE_SYMBOL_SCORE_ALPHA_DOWN   = 0.06   // [NOISE-4] أبطأ عند التراجع
+        private const val ADAPTIVE_SYMBOL_RATIO_ALPHA        = 0.12
+        private const val ADAPTIVE_SYMBOL_RATIO_ALPHA_DOWN   = 0.06   // [NOISE-4]
+        private const val ADAPTIVE_SYMBOL_SCORE_FACTOR       = 0.42
+        private const val ADAPTIVE_SYMBOL_RATIO_FACTOR       = 0.95
+        private const val ADAPTIVE_SYMBOL_LOG_SCORE_DELTA    = 0.004
+        private const val ADAPTIVE_SYMBOL_LOG_RATIO_DELTA    = 0.008
+
+        // ── تخفيف العتبات داخل الحمولة ───────────────────────────────
         private const val PAYLOAD_RELAXED_SYMBOL_SCORE_FACTOR = 0.86
         private const val PAYLOAD_RELAXED_SYMBOL_RATIO_FACTOR = 0.96
-        private const val SYNC_WAIT_THRESHOLD = 0.19
-        private const val SYNC_THRESHOLD = 0.22
-        private const val MAX_SYNC_WAIT_EXTENSIONS = 2
-        private const val RECORD_BUFFER_CHUNKS = 4
+
+        // ── الـ Sync ──────────────────────────────────────────────────
+        private const val SYNC_WAIT_THRESHOLD                = 0.19
+        private const val SYNC_THRESHOLD                     = 0.22
+        private const val MAX_SYNC_WAIT_EXTENSIONS           = 2
+
+        // ── [NOISE-3] تقدير الخلفية ───────────────────────────────────
+        private const val SNR_ENERGY_ALPHA                   = 0.002
+        private const val SNR_BOOST_MIN_RATIO                = 2.0
+        private const val SNR_MAX_THRESHOLD_REDUCTION        = 0.15
+
+        // ── [NOISE-2] Soft-decision ────────────────────────────────────
+        private const val SOFT_DECISION_TEMPERATURE          = 8.0
+
+        // ── [NOISE-5] Chirp mixing ─────────────────────────────────────
+        private const val CHIRP_COMPRESSED_WEIGHT            = 0.55
+        private const val CHIRP_CLASSIC_WEIGHT               = 0.45
+
+        private const val RECORD_BUFFER_CHUNKS               = 4
     }
 
-    private enum class State {
-        SEARCH_WAKE, SEARCH_SYNC, READ_FRAME, WAIT_EOT
-    }
+    // ══════════════════════════════════════════════════════════════════
+    //  أنواع داخلية
+    // ══════════════════════════════════════════════════════════════════
+
+    private enum class State { SEARCH_WAKE, SEARCH_SYNC, READ_FRAME, WAIT_EOT }
 
     private data class SymbolDetection(val value: Int, val nextCursor: Int)
     private data class ByteDetection(val value: Int, val nextCursor: Int)
     private data class SyncCandidate(val cursor: Int, val correlation: Double)
-    private data class SymbolWindowScores(val bestValue: Int, val bestScore: Double, val secondScore: Double)
-    private data class SymbolTimingCandidate(val offset: Int, val value: Int, val bestScore: Double, val secondScore: Double, val nextCursor: Int)
+    private data class SymbolWindowScores(
+        val bestValue: Int, val bestScore: Double, val secondScore: Double, val logMargin: Double
+    )
+    private data class SymbolTimingCandidate(
+        val offset: Int, val value: Int, val bestScore: Double,
+        val secondScore: Double, val logMargin: Double, val nextCursor: Int
+    )
     private data class RecoveredFrame(val payload: ByteArray, val nextCursor: Int, val startCursor: Int)
 
-    private val wakeSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
-    private val wakeHalfSamples = (wakeSamples / 2).coerceAtLeast(1)
-    private val syncSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
-    private val symbolSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYMBOL_MS, sampleRate)
-    private val eotSamples = AudioSignalProtocol.msToSamples(AudioSignalProtocol.EOT_MS, sampleRate)
-    private val searchHopSamples = (symbolSamples / 4).coerceAtLeast(1)
-    private val syncSearchStepSamples = (symbolSamples / 8).coerceAtLeast(1)
-    private val footerSearchStepSamples = (symbolSamples / 8).coerceAtLeast(1)
+    // ══════════════════════════════════════════════════════════════════
+    //  أحجام النوافذ
+    // ══════════════════════════════════════════════════════════════════
+
+    private val wakeSamples              = AudioSignalProtocol.msToSamples(AudioSignalProtocol.WAKE_MS, sampleRate)
+    private val wakeHalfSamples          = (wakeSamples / 2).coerceAtLeast(1)
+    private val syncSamples              = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYNC_MS, sampleRate)
+    private val symbolSamples            = AudioSignalProtocol.msToSamples(AudioSignalProtocol.SYMBOL_MS, sampleRate)
+    private val eotSamples               = AudioSignalProtocol.msToSamples(AudioSignalProtocol.EOT_MS, sampleRate)
+    private val searchHopSamples         = (symbolSamples / 4).coerceAtLeast(1)
+    private val syncSearchStepSamples    = (symbolSamples / 8).coerceAtLeast(1)
+    private val footerSearchStepSamples  = (symbolSamples / 8).coerceAtLeast(1)
     private val syncSearchPaddingSamples = maxOf(syncSamples * 8, symbolSamples * 4)
     private val footerSearchPaddingSamples = maxOf(eotSamples * 8, symbolSamples * 8)
-    private val wakeToSyncBacktrackSamples = wakeSamples
-    private val frameStartBacktrackSamples = (symbolSamples / 2).coerceAtLeast(1)
-    private val frameStartSearchSamples = maxOf(symbolSamples * 4, syncSamples * 2)
+    private val wakeToSyncBacktrackSamples  = wakeSamples
+    private val frameStartBacktrackSamples  = (symbolSamples / 2).coerceAtLeast(1)
+    private val frameStartSearchSamples     = maxOf(symbolSamples * 4, syncSamples * 2)
     private val frameStartSearchStepSamples = (symbolSamples / 16).coerceAtLeast(1)
-    private val frameHeaderProbeSamples = frameStartSearchSamples + (symbolSamples * 10)
-    private val minimumFrameLockSamples = symbolSamples * 6
-    private val syncWaitExtensionSamples = maxOf(syncSamples * 6, symbolSamples * 6)
+    private val frameHeaderProbeSamples     = frameStartSearchSamples + (symbolSamples * 10)
+    private val minimumFrameLockSamples     = symbolSamples * 6
+    private val syncWaitExtensionSamples    = maxOf(syncSamples * 6, symbolSamples * 6)
     private val syncCandidateWaitBudgetSamples = maxOf(syncSamples * 8, symbolSamples * 12)
-    private val eotSearchBacktrackSamples = maxOf(symbolSamples * 2, eotSamples)
-    private val jitterSamples = (symbolSamples / 2).coerceAtLeast(1)
-    private val jitterStepSamples = (symbolSamples / 16).coerceAtLeast(1)
-    private val coarseJitterStepSamples = (jitterStepSamples * 4).coerceAtLeast(jitterStepSamples)
-    private val coarseRefineRadiusSamples = coarseJitterStepSamples
+    private val eotSearchBacktrackSamples   = maxOf(symbolSamples * 2, eotSamples)
+    private val jitterSamples               = (symbolSamples / 2).coerceAtLeast(1)
+    private val jitterStepSamples           = (symbolSamples / 16).coerceAtLeast(1)
+    private val coarseJitterStepSamples     = (jitterStepSamples * 4).coerceAtLeast(jitterStepSamples)
+    private val coarseRefineRadiusSamples   = coarseJitterStepSamples
 
-    private val syncReference = buildSyncReference()
-    private val syncReferenceEnergy = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
-    private val syncReferenceCompressed = DoubleArray(syncReference.size) { index -> compressForCorrelation(syncReference[index]) }
+    // ══════════════════════════════════════════════════════════════════
+    //  مراجع محسوبة مسبقاً [PERF-1]
+    // ══════════════════════════════════════════════════════════════════
+
+    private val syncReference           = buildSyncReference()
+    private val syncReferenceEnergy     = syncReference.sumOf { it * it }.coerceAtLeast(1e-12)
+    private val syncReferenceCompressed = DoubleArray(syncReference.size) { i -> compressForCorrelation(syncReference[i]) }
     private val syncReferenceCompressedEnergy = syncReferenceCompressed.sumOf { it * it }.coerceAtLeast(1e-12)
 
-    private val wakeCoeff = goertzelCoeff(AudioSignalProtocol.WAKE_FREQ_HZ)
-    private val eotCoeff = goertzelCoeff(AudioSignalProtocol.EOT_FREQ_HZ)
-    private val symbolCoefficients = DoubleArray(AudioSignalProtocol.SYMBOL_FREQS_HZ.size) { index ->
-        goertzelCoeff(AudioSignalProtocol.SYMBOL_FREQS_HZ[index])
+    private val wakeCoeff          = goertzelCoeff(AudioSignalProtocol.WAKE_FREQ_HZ)
+    private val eotCoeff           = goertzelCoeff(AudioSignalProtocol.EOT_FREQ_HZ)
+    private val symbolCoefficients = DoubleArray(AudioSignalProtocol.SYMBOL_FREQS_HZ.size) { i ->
+        goertzelCoeff(AudioSignalProtocol.SYMBOL_FREQS_HZ[i])
     }
+    private val symbolFreqCount = symbolCoefficients.size  // تجنّب .size في الحلقة
 
-    private var state = State.SEARCH_WAKE
-    private val sampleBuffer = SlidingFloatBuffer()
-    private val bandPassFilter = BandPassFilter(sampleRate)
-    private val frameBytes = ByteArray(AudioSignalProtocol.MAX_FRAME_BYTES)
+    // ══════════════════════════════════════════════════════════════════
+    //  حالة الجهاز
+    // ══════════════════════════════════════════════════════════════════
 
-    private var frameSize = 0
-    private var cursor = 0
-    private var syncSearchLimit = 0
-    private var footerSearchLimit = 0
-    private var expectedFrameBytes = -1
-    private var frameStartCursor = -1
-    private var frameRecoveryAttempted = false
-    private var pendingText: String? = null
-    private var lastSyncCursor = -1
-    private var pendingSyncCandidateCursor = -1
+    private var state              = State.SEARCH_WAKE
+    private val sampleBuffer       = SlidingFloatBuffer()
+    private val bandPassFilter     = BandPassFilter(sampleRate)
+    private val frameBytes         = ByteArray(AudioSignalProtocol.MAX_FRAME_BYTES)
+
+    private var frameSize                         = 0
+    private var cursor                            = 0
+    private var syncSearchLimit                   = 0
+    private var footerSearchLimit                 = 0
+    private var expectedFrameBytes                = -1
+    private var frameStartCursor                  = -1
+    private var frameRecoveryAttempted            = false
+    private var pendingText: String?              = null
+    private var lastSyncCursor                    = -1
+    private var pendingSyncCandidateCursor        = -1
     private var pendingSyncCandidateBestCorrelation = Double.NEGATIVE_INFINITY
     private var pendingSyncCandidateStartSampleCount = 0L
-    private var syncWaitExtensions = 0
-    private var totalSamplesFed = 0L
-    private var autoPaddedEot = false
-    private var adaptiveAcceptedSymbolScore = Double.NaN
-    private var adaptiveAcceptedSymbolRatio = Double.NaN
+    private var syncWaitExtensions                = 0
+    private var totalSamplesFed                   = 0L
+    private var autoPaddedEot                     = false
+
+    private var adaptiveAcceptedSymbolScore       = Double.NaN
+    private var adaptiveAcceptedSymbolRatio       = Double.NaN
     private var lastLoggedAdaptiveSymbolThreshold = Double.NaN
-    private var lastLoggedAdaptiveSymbolRatio = Double.NaN
+    private var lastLoggedAdaptiveSymbolRatio     = Double.NaN
     private var lastSymbolFailureMessage: String? = null
-    private val symbolScoreCache = HashMap<Int, SymbolWindowScores?>()
+
+    // [NOISE-3] تقدير طاقة الخلفية
+    private var backgroundEnergyEma = MIN_SIGNAL_ENERGY * 4.0
+
+    // [PERF-3] ذاكرة تخزين مؤقت للرموز
+    private val symbolScoreCache = HashMap<Int, SymbolWindowScores?>(512)
+
+    // [NOISE-1] نافذة median دوّارة
+    private val medianBuf = FloatArray(3)
+
+    // ══════════════════════════════════════════════════════════════════
+    //  واجهة عامة
+    // ══════════════════════════════════════════════════════════════════
 
     data class AudioCaptureHandle(val record: AudioRecord, val sourceLabel: String)
 
     val recommendedReadSizeSamples: Int = maxOf(symbolSamples * 4, wakeSamples)
 
     fun reset() {
-        state = State.SEARCH_WAKE
-        cursor = 0
-        syncSearchLimit = 0
-        footerSearchLimit = 0
-        expectedFrameBytes = -1
-        frameStartCursor = -1
-        frameRecoveryAttempted = false
-        pendingText = null
-        lastSyncCursor = -1
+        state                             = State.SEARCH_WAKE
+        cursor                            = 0
+        syncSearchLimit                   = 0
+        footerSearchLimit                 = 0
+        expectedFrameBytes                = -1
+        frameStartCursor                  = -1
+        frameRecoveryAttempted            = false
+        pendingText                       = null
+        lastSyncCursor                    = -1
         clearPendingSyncCandidate()
-        syncWaitExtensions = 0
-        totalSamplesFed = 0L
-        autoPaddedEot = false
-        adaptiveAcceptedSymbolScore = Double.NaN
-        adaptiveAcceptedSymbolRatio = Double.NaN
+        syncWaitExtensions                = 0
+        totalSamplesFed                   = 0L
+        autoPaddedEot                     = false
+        adaptiveAcceptedSymbolScore       = Double.NaN
+        adaptiveAcceptedSymbolRatio       = Double.NaN
         lastLoggedAdaptiveSymbolThreshold = Double.NaN
-        lastLoggedAdaptiveSymbolRatio = Double.NaN
-        lastSymbolFailureMessage = null
-        frameSize = 0
+        lastLoggedAdaptiveSymbolRatio     = Double.NaN
+        lastSymbolFailureMessage          = null
+        frameSize                         = 0
+        backgroundEnergyEma               = MIN_SIGNAL_ENERGY * 4.0
         symbolScoreCache.clear()
         sampleBuffer.clear()
         bandPassFilter.reset()
@@ -150,7 +243,8 @@ class AudioSignalDecoder(
         ).coerceAtLeast(recommendedReadSizeSamples * 2 * RECORD_BUFFER_CHUNKS)
 
         val sources = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) add(MediaRecorder.AudioSource.UNPROCESSED to "UNPROCESSED")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+                add(MediaRecorder.AudioSource.UNPROCESSED to "UNPROCESSED")
             add(MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION")
             add(MediaRecorder.AudioSource.MIC to "MIC")
         }.distinctBy { it.first }
@@ -166,7 +260,6 @@ class AudioSignalDecoder(
             }
             if (fallbackHandle?.record !== record) runCatching { record.release() }
         }
-
         return fallbackHandle ?: AudioCaptureHandle(buildAudioRecord(MediaRecorder.AudioSource.MIC, minBufferBytes), "MIC")
     }
 
@@ -213,8 +306,7 @@ class AudioSignalDecoder(
 
     fun offerPcm16(samples: ShortArray, count: Int = samples.size): List<String> {
         val boundedCount = count.coerceIn(0, samples.size)
-        // تحسين: معالجة العينات كحزمة واحدة بدلاً من عينة عينة
-        sampleBuffer.appendChunk(samples, boundedCount, bandPassFilter)
+        sampleBuffer.appendChunk(samples, boundedCount, bandPassFilter, medianBuf)
         totalSamplesFed += boundedCount.toLong()
         return processAvailableFrames()
     }
@@ -225,6 +317,10 @@ class AudioSignalDecoder(
         return processAvailableFrames()
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  حلقة المعالجة الرئيسية
+    // ══════════════════════════════════════════════════════════════════
+
     private fun processAvailableFrames(): List<String> {
         val results = mutableListOf<String>()
         var progressed: Boolean
@@ -232,36 +328,50 @@ class AudioSignalDecoder(
             progressed = when (state) {
                 State.SEARCH_WAKE -> searchWakeTone()
                 State.SEARCH_SYNC -> searchSyncWord()
-                State.READ_FRAME -> readFrameBytes()
-                State.WAIT_EOT -> searchEndOfTransmission(results)
+                State.READ_FRAME  -> readFrameBytes()
+                State.WAIT_EOT    -> searchEndOfTransmission(results)
             }
         } while (progressed)
         trimBuffer()
         return results
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  البحث عن نغمة الإيقاظ
+    // ══════════════════════════════════════════════════════════════════
+
     private fun searchWakeTone(): Boolean {
         val startCursor = cursor
         var weakEnergy: Double? = null
         while (cursor + wakeSamples <= sampleBuffer.size) {
             val energy = windowEnergy(cursor, wakeSamples)
+
+            // [NOISE-3] تحديث تقدير طاقة الخلفية عند الإشارات الضعيفة
+            if (energy < MIN_SIGNAL_ENERGY * 32.0) {
+                backgroundEnergyEma += (energy - backgroundEnergyEma) * SNR_ENERGY_ALPHA
+            }
+
             weakEnergy = trackWeakSignalEnergy(weakEnergy, energy)
-            val score = goertzelNormalisedScore(cursor, wakeSamples, wakeCoeff, energy)
-            val firstHalfEnergy = windowEnergy(cursor, wakeHalfSamples)
-            val secondHalfLength = (wakeSamples - wakeHalfSamples).coerceAtLeast(1)
-            val secondHalfStart = cursor + wakeHalfSamples
-            val secondHalfEnergy = windowEnergy(secondHalfStart, secondHalfLength)
 
-            val firstHalfScore = goertzelNormalisedScore(cursor, wakeHalfSamples, wakeCoeff, firstHalfEnergy)
-            val secondHalfScore = goertzelNormalisedScore(secondHalfStart, secondHalfLength, wakeCoeff, secondHalfEnergy)
+            val score            = goertzelNormalisedScore(cursor, wakeSamples, wakeCoeff, energy)
+            val firstHalfEnergy  = windowEnergy(cursor, wakeHalfSamples)
+            val secondHalfLen    = (wakeSamples - wakeHalfSamples).coerceAtLeast(1)
+            val secondHalfStart  = cursor + wakeHalfSamples
+            val secondHalfEnergy = windowEnergy(secondHalfStart, secondHalfLen)
+            val firstHalfScore   = goertzelNormalisedScore(cursor, wakeHalfSamples, wakeCoeff, firstHalfEnergy)
+            val secondHalfScore  = goertzelNormalisedScore(secondHalfStart, secondHalfLen, wakeCoeff, secondHalfEnergy)
 
-            if (energy >= MIN_SIGNAL_ENERGY && score >= WAKE_THRESHOLD &&
-                firstHalfScore >= WAKE_HALF_THRESHOLD && secondHalfScore >= WAKE_HALF_THRESHOLD) {
+            // [NOISE-3] تكييف العتبات حسب SNR
+            val effectiveWakeThreshold     = adaptiveWakeThreshold(WAKE_THRESHOLD, energy)
+            val effectiveWakeHalfThreshold = adaptiveWakeThreshold(WAKE_HALF_THRESHOLD, energy)
 
+            if (energy >= MIN_SIGNAL_ENERGY && score >= effectiveWakeThreshold &&
+                firstHalfScore >= effectiveWakeHalfThreshold && secondHalfScore >= effectiveWakeHalfThreshold
+            ) {
                 val detectedWakeStart = cursor
                 emitWeakEnergy("Wake", weakEnergy)
                 emitDebug("Wake detected")
-                cursor = (detectedWakeStart + wakeSamples - wakeToSyncBacktrackSamples).coerceAtLeast(0)
+                cursor          = (detectedWakeStart + wakeSamples - wakeToSyncBacktrackSamples).coerceAtLeast(0)
                 syncSearchLimit = detectedWakeStart + wakeSamples + syncSearchPaddingSamples
                 clearPendingSyncCandidate()
                 syncWaitExtensions = 0
@@ -274,10 +384,15 @@ class AudioSignalDecoder(
         return cursor != startCursor
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  البحث عن كلمة المزامنة
+    // ══════════════════════════════════════════════════════════════════
+
     private fun searchSyncWord(): Boolean {
         val startCursor = cursor
         var bestCorrelation = Double.NEGATIVE_INFINITY
         var weakEnergy: Double? = null
+
         if (cursor > syncSearchLimit) {
             emitSyncDiagnostics(bestCorrelation, weakEnergy)
             clearPendingSyncCandidate()
@@ -293,10 +408,11 @@ class AudioSignalDecoder(
         val scanEnd = minOf(syncSearchLimit, sampleBuffer.size - syncSamples)
         val syncCandidates = mutableListOf<SyncCandidate>()
         var scanCursor = cursor
+
         while (scanCursor <= scanEnd) {
             val energy = windowEnergy(scanCursor, syncSamples)
             weakEnergy = trackWeakSignalEnergy(weakEnergy, energy)
-            val correlation = chirpCorrelation(scanCursor)
+            val correlation = chirpCorrelation(scanCursor)  // [PERF-2][NOISE-5]
             if (correlation > bestCorrelation) bestCorrelation = correlation
             if (correlation >= SYNC_WAIT_THRESHOLD) appendSyncCandidate(syncCandidates, scanCursor, correlation)
             scanCursor += syncSearchStepSamples
@@ -304,7 +420,7 @@ class AudioSignalDecoder(
 
         val thresholdCandidates = syncCandidates.filter { it.correlation >= SYNC_THRESHOLD }
         for (candidate in thresholdCandidates) {
-            val estimatedFrameStart = (candidate.cursor + syncSamples - frameStartBacktrackSamples).coerceAtLeast(0)
+            val estimatedFrameStart     = (candidate.cursor + syncSamples - frameStartBacktrackSamples).coerceAtLeast(0)
             val minimumHeaderSamplesEnd = estimatedFrameStart + minimumFrameLockSamples
             if (sampleBuffer.size < minimumHeaderSamplesEnd) {
                 emitSyncDiagnostics(bestCorrelation, weakEnergy)
@@ -315,22 +431,21 @@ class AudioSignalDecoder(
                 return false
             }
             val alignedFrameStart = locateFrameStart(estimatedFrameStart)
-            val headerProbeEnd = estimatedFrameStart + frameHeaderProbeSamples
+            val headerProbeEnd    = estimatedFrameStart + frameHeaderProbeSamples
             if (alignedFrameStart != null) {
                 emitSyncDiagnostics(bestCorrelation, weakEnergy)
                 emitDebug("Sync locked")
-                lastSyncCursor = candidate.cursor
+                lastSyncCursor         = candidate.cursor
                 clearPendingSyncCandidate()
-                cursor = alignedFrameStart
-                frameStartCursor = alignedFrameStart
+                cursor                 = alignedFrameStart
+                frameStartCursor       = alignedFrameStart
                 frameRecoveryAttempted = false
-                frameSize = 0
-                expectedFrameBytes = -1
-                pendingText = null
+                frameSize              = 0
+                expectedFrameBytes     = -1
+                pendingText            = null
                 state = State.READ_FRAME
                 return true
             }
-
             emitSyncDiagnostics(bestCorrelation, weakEnergy)
             emitDebug("Sync hit ${formatCorrelation(candidate.correlation)}, but Header Search failed")
             if (sampleBuffer.size < headerProbeEnd) {
@@ -400,6 +515,10 @@ class AudioSignalDecoder(
         candidates += SyncCandidate(candidateCursor, correlation)
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  قراءة بايتات الإطار
+    // ══════════════════════════════════════════════════════════════════
+
     private fun readFrameBytes(): Boolean {
         val startCursor = cursor
         while (cursor + symbolSamples * 2 <= sampleBuffer.size) {
@@ -407,12 +526,11 @@ class AudioSignalDecoder(
                 if (frameSize < AudioSignalProtocol.FRAME_HEADER_SIZE) {
                     restartAfterFalseSync("Frame header byte ${frameSize + 1} decode failed${formatLastSymbolFailureSuffix()}")
                 } else {
-                    val recovered = attemptFrameRecovery("Frame payload byte ${frameSize - AudioSignalProtocol.FRAME_HEADER_SIZE + 1} decode failed" + formatLastSymbolFailureSuffix())
-                    if (recovered != null) {
-                        finishDecodedFrame(recovered.payload, recovered.nextCursor)
-                        return true
-                    }
-                    emitDebug("Frame payload byte ${frameSize - AudioSignalProtocol.FRAME_HEADER_SIZE + 1} decode failed" + formatLastSymbolFailureSuffix())
+                    val recovered = attemptFrameRecovery(
+                        "Frame payload byte ${frameSize - AudioSignalProtocol.FRAME_HEADER_SIZE + 1} decode failed${formatLastSymbolFailureSuffix()}"
+                    )
+                    if (recovered != null) { finishDecodedFrame(recovered.payload, recovered.nextCursor); return true }
+                    emitDebug("Frame payload byte ${frameSize - AudioSignalProtocol.FRAME_HEADER_SIZE + 1} decode failed${formatLastSymbolFailureSuffix()}")
                     resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
                 }
                 return true
@@ -420,24 +538,21 @@ class AudioSignalDecoder(
             clearLastSymbolFailure()
             frameBytes[frameSize] = byteValue.toByte()
             frameSize++
+
             when (frameSize) {
                 1 -> if ((frameBytes[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) {
-                    restartAfterFalseSync("Frame magic[0] mismatch: got ${formatHexByte(frameBytes[0].toInt() and 0xFF)}")
-                    return true
+                    restartAfterFalseSync("Frame magic[0] mismatch: got ${formatHexByte(frameBytes[0].toInt() and 0xFF)}"); return true
                 }
                 2 -> if ((frameBytes[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) {
-                    restartAfterFalseSync("Frame magic[1] mismatch: got ${formatHexByte(frameBytes[1].toInt() and 0xFF)}")
-                    return true
+                    restartAfterFalseSync("Frame magic[1] mismatch: got ${formatHexByte(frameBytes[1].toInt() and 0xFF)}"); return true
                 }
                 3 -> if ((frameBytes[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) {
-                    restartAfterFalseSync("Frame version mismatch: got ${formatHexByte(frameBytes[2].toInt() and 0xFF)}")
-                    return true
+                    restartAfterFalseSync("Frame version mismatch: got ${formatHexByte(frameBytes[2].toInt() and 0xFF)}"); return true
                 }
                 AudioSignalProtocol.FRAME_HEADER_SIZE -> {
                     val payloadLength = ((frameBytes[3].toInt() and 0xFF) shl 8) or (frameBytes[4].toInt() and 0xFF)
                     if (payloadLength <= 0 || payloadLength > AudioSignalProtocol.MAX_PAYLOAD_BYTES) {
-                        restartAfterFalseSync("Frame length invalid: $payloadLength bytes")
-                        return true
+                        restartAfterFalseSync("Frame length invalid: $payloadLength bytes"); return true
                     }
                     expectedFrameBytes = AudioSignalProtocol.FRAME_HEADER_SIZE + payloadLength + AudioSignalProtocol.FRAME_CRC_SIZE
                     emitDebug("Frame header ok payload=$payloadLength")
@@ -445,18 +560,14 @@ class AudioSignalDecoder(
             }
 
             if (expectedFrameBytes > 0 && frameSize >= expectedFrameBytes) {
-                val payload = AudioSignalProtocol.validateFrame(frameBytes, expectedFrameBytes)
-                    ?: run {
-                        val validationFailure = diagnoseFrameValidation(expectedFrameBytes)
-                        val recovered = attemptFrameRecovery(validationFailure)
-                        if (recovered != null) {
-                            finishDecodedFrame(recovered.payload, recovered.nextCursor)
-                            return true
-                        }
-                        emitDebug(validationFailure)
-                        resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
-                        return true
-                    }
+                val payload = AudioSignalProtocol.validateFrame(frameBytes, expectedFrameBytes) ?: run {
+                    val validationFailure = diagnoseFrameValidation(expectedFrameBytes)
+                    val recovered = attemptFrameRecovery(validationFailure)
+                    if (recovered != null) { finishDecodedFrame(recovered.payload, recovered.nextCursor); return true }
+                    emitDebug(validationFailure)
+                    resetForNextSearch((cursor - symbolSamples).coerceAtLeast(0))
+                    return true
+                }
                 finishDecodedFrame(payload, cursor)
                 return true
             }
@@ -464,17 +575,17 @@ class AudioSignalDecoder(
         return cursor != startCursor
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  البحث عن نهاية الإرسال
+    // ══════════════════════════════════════════════════════════════════
+
     private fun searchEndOfTransmission(results: MutableList<String>): Boolean {
-        val message = pendingText ?: run {
-            resetForNextSearch(cursor)
-            return true
-        }
+        val message = pendingText ?: run { resetForNextSearch(cursor); return true }
         val startCursor = cursor
+
         if (cursor > footerSearchLimit) {
             emitDebug("EOT inferred (footer timeout)")
-            results += message
-            resetForNextSearch(cursor)
-            return true
+            results += message; resetForNextSearch(cursor); return true
         }
         if (cursor + eotSamples > sampleBuffer.size) {
             val missingSamples = cursor + eotSamples - sampleBuffer.size
@@ -486,53 +597,46 @@ class AudioSignalDecoder(
             }
             if (autoPaddedEot) {
                 emitDebug("EOT inferred after flush")
-                results += message
-                resetForNextSearch(sampleBuffer.size)
-                return true
+                results += message; resetForNextSearch(sampleBuffer.size); return true
             }
             return false
         }
 
-        val scanEnd = minOf(footerSearchLimit, sampleBuffer.size - eotSamples)
-        var bestScore = Double.NEGATIVE_INFINITY
+        val scanEnd    = minOf(footerSearchLimit, sampleBuffer.size - eotSamples)
+        var bestScore  = Double.NEGATIVE_INFINITY
         var bestCursor = -1
         var scanCursor = cursor
         while (scanCursor <= scanEnd) {
             val energy = windowEnergy(scanCursor, eotSamples)
-            val score = goertzelNormalisedScore(scanCursor, eotSamples, eotCoeff, energy)
-            if (score > bestScore) {
-                bestScore = score
-                bestCursor = scanCursor
-            }
+            val score  = goertzelNormalisedScore(scanCursor, eotSamples, eotCoeff, energy)
+            if (score > bestScore) { bestScore = score; bestCursor = scanCursor }
             scanCursor += footerSearchStepSamples
         }
 
         if (bestCursor >= 0 && bestScore >= EOT_THRESHOLD) {
             emitDebug("EOT detected")
-            results += message
-            resetForNextSearch(bestCursor + eotSamples)
-            return true
+            results += message; resetForNextSearch(bestCursor + eotSamples); return true
         }
 
         if (scanEnd < footerSearchLimit) {
             cursor = scanEnd.coerceAtLeast(startCursor)
             if (cursor == startCursor && autoPaddedEot) {
                 emitDebug("EOT inferred bestScore=${formatCorrelation(bestScore)}")
-                results += message
-                resetForNextSearch(scanEnd)
-                return true
+                results += message; resetForNextSearch(scanEnd); return true
             }
             return cursor != startCursor
         }
 
         if (scanCursor > footerSearchLimit) {
             emitDebug("EOT inferred bestScore=${formatCorrelation(bestScore)}")
-            results += message
-            resetForNextSearch(scanEnd)
-            return true
+            results += message; resetForNextSearch(scanEnd); return true
         }
         return cursor != startCursor
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  فكّ تشفير البايت / الرمز
+    // ══════════════════════════════════════════════════════════════════
 
     private fun decodeNextByte(): Int? {
         val detection = decodeByteAt(cursor) ?: return null
@@ -541,14 +645,8 @@ class AudioSignalDecoder(
     }
 
     private fun decodeByteAt(startCursor: Int): ByteDetection? {
-        val first = decodeNibbleAt(startCursor) ?: run {
-            prefixLastSymbolFailure("byte high nibble")
-            return null
-        }
-        val second = decodeNibbleAt(first.nextCursor) ?: run {
-            prefixLastSymbolFailure("byte low nibble")
-            return null
-        }
+        val first = decodeNibbleAt(startCursor) ?: run { prefixLastSymbolFailure("byte high nibble"); return null }
+        val second = decodeNibbleAt(first.nextCursor) ?: run { prefixLastSymbolFailure("byte low nibble"); return null }
         return ByteDetection((first.value shl AudioSignalProtocol.BITS_PER_SYMBOL) or second.value, second.nextCursor)
     }
 
@@ -560,55 +658,88 @@ class AudioSignalDecoder(
         }
 
         candidate ?: run {
-            noteLastSymbolFailure("no usable symbol window near sample=$expectedCursor")
-            return null
+            noteLastSymbolFailure("no usable symbol window near sample=$expectedCursor"); return null
         }
-        val adaptiveScoreThreshold = currentAdaptiveSymbolScoreThreshold()
+
+        val adaptiveScoreThreshold  = currentAdaptiveSymbolScoreThreshold()
         val effectiveScoreThreshold = effectiveSymbolScoreThreshold(adaptiveScoreThreshold)
+
         if (candidate.bestScore < effectiveScoreThreshold) {
             noteLastSymbolFailure("score ${formatCorrelation(candidate.bestScore)} < ${formatCorrelation(effectiveScoreThreshold)} at sample=$expectedCursor")
             return null
         }
-        val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
-        val ratio = candidate.bestScore / (second + 1e-9)
-        val adaptiveRatioThreshold = currentAdaptiveSymbolRatioThreshold()
+
+        val adaptiveRatioThreshold  = currentAdaptiveSymbolRatioThreshold()
         val effectiveRatioThreshold = effectiveSymbolRatioThreshold(adaptiveRatioThreshold)
-        if (ratio < effectiveRatioThreshold) {
+
+        // [NOISE-2] مقارنة log-margin مع ln(threshold) بدلاً من النسبة الخطية
+        if (candidate.logMargin < ln(effectiveRatioThreshold)) {
+            val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
+            val ratio  = candidate.bestScore / (second + 1e-9)
             noteLastSymbolFailure("ratio ${formatRatio(ratio)} < ${formatRatio(effectiveRatioThreshold)} at sample=$expectedCursor")
             return null
         }
+
+        val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
+        val ratio  = candidate.bestScore / (second + 1e-9)
         updateAdaptiveSymbolThresholds(candidate.bestScore, ratio)
         clearLastSymbolFailure()
         return SymbolDetection(candidate.value, candidate.nextCursor)
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  [NOISE-2][PERF-1] حساب درجات نافذة الرمز مع Soft-decision
+    // ══════════════════════════════════════════════════════════════════
+
     private fun computeSymbolWindowScores(start: Int): SymbolWindowScores? {
         val energy = windowEnergy(start, symbolSamples)
         if (energy < MIN_SIGNAL_ENERGY) return null
 
-        var localBest = Double.NEGATIVE_INFINITY
-        var localSecond = Double.NEGATIVE_INFINITY
+        val coeffs = symbolCoefficients           // مرجع محلي
+        val count  = symbolFreqCount
+        val buf    = sampleBuffer.data
+        val end    = (start + symbolSamples).coerceAtMost(sampleBuffer.size)
+        val invDen = 1.0 / (energy * symbolSamples.toDouble() + 1e-12)
+
+        var localBest      = Double.NEGATIVE_INFINITY
+        var localSecond    = Double.NEGATIVE_INFINITY
         var localBestIndex = -1
-        for (index in symbolCoefficients.indices) {
-            val score = goertzelNormalisedScore(start, symbolSamples, symbolCoefficients[index], energy)
+
+        for (fi in 0 until count) {
+            val coeff = coeffs[fi]
+            var s0 = 0.0; var s1 = 0.0
+            for (i in start until end) {
+                val s = buf[i].toDouble() + coeff * s0 - s1
+                s1 = s0; s0 = s
+            }
+            val power = s1 * s1 + s0 * s0 - coeff * s0 * s1
+            val score = power * invDen
             if (score > localBest) {
-                localSecond = localBest
-                localBest = score
-                localBestIndex = index
+                localSecond = localBest; localBest = score; localBestIndex = fi
             } else if (score > localSecond) {
                 localSecond = score
             }
         }
         if (localBestIndex < 0) return null
-        return SymbolWindowScores(localBestIndex, localBest, localSecond)
+
+        // [NOISE-2] حساب log-margin عبر softmax بسيط
+        val scaledBest   = localBest   * SOFT_DECISION_TEMPERATURE
+        val scaledSecond = if (localSecond.isFinite()) localSecond * SOFT_DECISION_TEMPERATURE else Double.NEGATIVE_INFINITY
+        val logMargin    = scaledBest - (if (scaledSecond.isFinite()) scaledSecond else scaledBest - 10.0)
+
+        return SymbolWindowScores(localBestIndex, localBest, localSecond, logMargin)
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  توقيت الرموز
+    // ══════════════════════════════════════════════════════════════════
 
     private fun coarseScanSymbolTiming(expectedCursor: Int): SymbolTimingCandidate? {
         var best: SymbolTimingCandidate? = evaluateSymbolTimingOffset(expectedCursor, 0)
         var delta = coarseJitterStepSamples
         while (delta <= jitterSamples) {
             best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor, -delta))
-            best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor, delta))
+            best = selectBetterSymbolCandidate(best, evaluateSymbolTimingOffset(expectedCursor,  delta))
             delta += coarseJitterStepSamples
         }
         return best
@@ -616,7 +747,7 @@ class AudioSignalDecoder(
 
     private fun refineSymbolTiming(expectedCursor: Int, coarseOffset: Int): SymbolTimingCandidate? {
         val offsetStart = (coarseOffset - coarseRefineRadiusSamples).coerceAtLeast(-jitterSamples)
-        val offsetEnd = (coarseOffset + coarseRefineRadiusSamples).coerceAtMost(jitterSamples)
+        val offsetEnd   = (coarseOffset + coarseRefineRadiusSamples).coerceAtMost(jitterSamples)
         return scanSymbolTimingRange(expectedCursor, offsetStart, offsetEnd, jitterStepSamples)
     }
 
@@ -635,22 +766,24 @@ class AudioSignalDecoder(
         val start = expectedCursor + offset
         if (start < 0 || start + symbolSamples > sampleBuffer.size) return null
         val scores = symbolScoreCache.getOrPut(start) { computeSymbolWindowScores(start) } ?: return null
-        return SymbolTimingCandidate(offset, scores.bestValue, scores.bestScore, scores.secondScore, start + symbolSamples)
+        return SymbolTimingCandidate(offset, scores.bestValue, scores.bestScore, scores.secondScore, scores.logMargin, start + symbolSamples)
     }
 
     private fun selectBetterSymbolCandidate(current: SymbolTimingCandidate?, candidate: SymbolTimingCandidate?): SymbolTimingCandidate? {
         if (candidate == null) return current
-        if (current == null) return candidate
+        if (current == null)   return candidate
         return if (candidate.bestScore > current.bestScore) candidate else current
     }
 
     private fun isUsableSymbolTimingCandidate(candidate: SymbolTimingCandidate?): Boolean {
         candidate ?: return false
         if (candidate.bestScore < currentAdaptiveSymbolScoreThreshold()) return false
-        val second = if (candidate.secondScore.isFinite()) candidate.secondScore else 0.0
-        val ratio = candidate.bestScore / (second + 1e-9)
-        return ratio >= currentAdaptiveSymbolRatioThreshold()
+        return candidate.logMargin >= ln(currentAdaptiveSymbolRatioThreshold())  // [NOISE-2]
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  عتبات التكيّف [NOISE-4]
+    // ══════════════════════════════════════════════════════════════════
 
     private fun currentAdaptiveSymbolScoreThreshold(): Double {
         if (!adaptiveAcceptedSymbolScore.isFinite()) return SYMBOL_THRESHOLD
@@ -672,13 +805,24 @@ class AudioSignalDecoder(
         return (baseThreshold * PAYLOAD_RELAXED_SYMBOL_RATIO_FACTOR).coerceIn(MIN_ADAPTIVE_SYMBOL_RATIO, SYMBOL_SEPARATION_RATIO)
     }
 
-    private fun shouldRelaxPayloadThresholds(): Boolean {
-        return state == State.READ_FRAME && expectedFrameBytes > 0 && frameSize >= AudioSignalProtocol.FRAME_HEADER_SIZE
-    }
+    private fun shouldRelaxPayloadThresholds(): Boolean =
+        state == State.READ_FRAME && expectedFrameBytes > 0 && frameSize >= AudioSignalProtocol.FRAME_HEADER_SIZE
 
+    /**
+     * [NOISE-4] EMA غير متماثل: alpha أعلى عند الارتفاع، أقل عند التراجع.
+     * يمنع انهيار العتبة عند ضوضاء مؤقتة.
+     */
     private fun updateAdaptiveSymbolThresholds(bestScore: Double, ratio: Double) {
-        adaptiveAcceptedSymbolScore = if (adaptiveAcceptedSymbolScore.isFinite()) lerp(adaptiveAcceptedSymbolScore, bestScore, ADAPTIVE_SYMBOL_SCORE_ALPHA) else bestScore
-        adaptiveAcceptedSymbolRatio = if (adaptiveAcceptedSymbolRatio.isFinite()) lerp(adaptiveAcceptedSymbolRatio, ratio, ADAPTIVE_SYMBOL_RATIO_ALPHA) else ratio
+        adaptiveAcceptedSymbolScore = if (adaptiveAcceptedSymbolScore.isFinite()) {
+            val alpha = if (bestScore > adaptiveAcceptedSymbolScore) ADAPTIVE_SYMBOL_SCORE_ALPHA else ADAPTIVE_SYMBOL_SCORE_ALPHA_DOWN
+            lerp(adaptiveAcceptedSymbolScore, bestScore, alpha)
+        } else bestScore
+
+        adaptiveAcceptedSymbolRatio = if (adaptiveAcceptedSymbolRatio.isFinite()) {
+            val alpha = if (ratio > adaptiveAcceptedSymbolRatio) ADAPTIVE_SYMBOL_RATIO_ALPHA else ADAPTIVE_SYMBOL_RATIO_ALPHA_DOWN
+            lerp(adaptiveAcceptedSymbolRatio, ratio, alpha)
+        } else ratio
+
         emitAdaptiveSymbolDebugIfNeeded()
     }
 
@@ -688,24 +832,26 @@ class AudioSignalDecoder(
         val scoreThreshold = currentAdaptiveSymbolScoreThreshold()
         val ratioThreshold = currentAdaptiveSymbolRatioThreshold()
         if (!scoreThreshold.isFinite() || !ratioThreshold.isFinite()) return
-
         val shouldLog = !lastLoggedAdaptiveSymbolThreshold.isFinite() ||
                 abs(scoreThreshold - lastLoggedAdaptiveSymbolThreshold) >= ADAPTIVE_SYMBOL_LOG_SCORE_DELTA ||
                 !lastLoggedAdaptiveSymbolRatio.isFinite() ||
                 abs(ratioThreshold - lastLoggedAdaptiveSymbolRatio) >= ADAPTIVE_SYMBOL_LOG_RATIO_DELTA
-
         if (!shouldLog) return
         emitDebug("Symbol adapt threshold=${formatCorrelation(scoreThreshold)} ratio=${formatRatio(ratioThreshold)}")
         lastLoggedAdaptiveSymbolThreshold = scoreThreshold
-        lastLoggedAdaptiveSymbolRatio = ratioThreshold
+        lastLoggedAdaptiveSymbolRatio     = ratioThreshold
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  تحديد بداية الإطار
+    // ══════════════════════════════════════════════════════════════════
+
     private fun locateFrameStart(estimatedCursor: Int): Int? {
-        val searchStart = (estimatedCursor - frameStartSearchSamples).coerceAtLeast(0)
+        val searchStart          = (estimatedCursor - frameStartSearchSamples).coerceAtLeast(0)
         val latestCandidateStart = sampleBuffer.size - (symbolSamples * 10)
         if (latestCandidateStart < searchStart) return null
         val searchEnd = (estimatedCursor + frameStartSearchSamples).coerceAtMost(latestCandidateStart)
-        val byteCache = HashMap<Int, ByteDetection?>()
+        val byteCache = HashMap<Int, ByteDetection?>(64)
         var candidateCursor = searchStart
         while (candidateCursor <= searchEnd) {
             val first = decodeByteAtCached(candidateCursor, byteCache)
@@ -730,146 +876,254 @@ class AudioSignalDecoder(
         return null
     }
 
-    private fun decodeByteAtCached(startCursor: Int, cache: MutableMap<Int, ByteDetection?>): ByteDetection? {
-        return cache.getOrPut(startCursor) { decodeByteAt(startCursor) }
-    }
+    private fun decodeByteAtCached(startCursor: Int, cache: MutableMap<Int, ByteDetection?>): ByteDetection? =
+        cache.getOrPut(startCursor) { decodeByteAt(startCursor) }
 
-    // تحسين: وصول مباشر للمصفوفة لتقليل Function Call Overhead
+    // ══════════════════════════════════════════════════════════════════
+    //  [PERF-2][NOISE-5] chirpCorrelation — حلقة واحدة + وزن مرن
+    // ══════════════════════════════════════════════════════════════════
+
     private fun chirpCorrelation(start: Int): Double {
-        var dot = 0.0
-        var energy = 0.0
-        var compressedDot = 0.0
+        var dot              = 0.0
+        var energy           = 0.0
+        var compressedDot    = 0.0
         var compressedEnergy = 0.0
 
-        val buf = sampleBuffer.data
-        val ref = syncReference
+        val buf     = sampleBuffer.data
+        val ref     = syncReference
         val refComp = syncReferenceCompressed
+        val n       = syncSamples
 
-        for (i in 0 until syncSamples) {
-            val sample = buf[start + i].toDouble()
+        for (i in 0 until n) {
+            val sample    = buf[start + i].toDouble()
             val reference = ref[i]
-            dot += sample * reference
-            energy += sample * sample
-
-            // Inlined compressForCorrelation
-            val compressedSample = sample / (0.12 + abs(sample))
-            compressedDot += compressedSample * refComp[i]
-            compressedEnergy += compressedSample * compressedSample
+            dot          += sample * reference
+            energy       += sample * sample
+            val cs        = sample / (0.12 + abs(sample))  // inline compress
+            compressedDot    += cs * refComp[i]
+            compressedEnergy += cs * cs
         }
 
-        val classicCorrelation = if (energy >= MIN_SIGNAL_ENERGY) abs(dot) / sqrt(energy * syncReferenceEnergy) else 0.0
-        val compressedCorrelation = if (compressedEnergy >= MIN_SIGNAL_ENERGY) abs(compressedDot) / sqrt(compressedEnergy * syncReferenceCompressedEnergy) else 0.0
-        return maxOf(classicCorrelation, compressedCorrelation)
+        val classicCorr    = if (energy           >= MIN_SIGNAL_ENERGY) abs(dot)           / sqrt(energy           * syncReferenceEnergy          ) else 0.0
+        val compressedCorr = if (compressedEnergy >= MIN_SIGNAL_ENERGY) abs(compressedDot) / sqrt(compressedEnergy * syncReferenceCompressedEnergy) else 0.0
+
+        // [NOISE-5] مزيج مرجّح بدلاً من max()
+        return CHIRP_CLASSIC_WEIGHT * classicCorr + CHIRP_COMPRESSED_WEIGHT * compressedCorr
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  Goertzel
+    // ══════════════════════════════════════════════════════════════════
+
     private fun goertzelCoeff(targetHz: Double): Double {
-        val omega = (2.0 * PI * targetHz) / sampleRate.toDouble()
+        val omega = 2.0 * PI * targetHz / sampleRate.toDouble()
         return 2.0 * cos(omega)
     }
 
-    // تحسين: وصول مباشر للمصفوفة
     private fun goertzelNormalisedScore(start: Int, length: Int, coeff: Double, energy: Double): Double {
         if (energy < MIN_SIGNAL_ENERGY) return 0.0
-        var sPrev = 0.0
-        var sPrev2 = 0.0
+        var s0 = 0.0; var s1 = 0.0
         val end = (start + length).coerceAtMost(sampleBuffer.size)
         val buf = sampleBuffer.data
         for (i in start until end) {
-            val value = buf[i].toDouble()
-            val s = value + coeff * sPrev - sPrev2
-            sPrev2 = sPrev
-            sPrev = s
+            val s = buf[i].toDouble() + coeff * s0 - s1
+            s1 = s0; s0 = s
         }
-        val power = sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2
+        val power = s1 * s1 + s0 * s0 - coeff * s0 * s1
         return power / (energy * length.toDouble() + 1e-12)
     }
 
     private fun windowEnergy(start: Int, length: Int): Double = sampleBuffer.windowEnergy(start, length)
 
+    // ══════════════════════════════════════════════════════════════════
+    //  [NOISE-3] تكييف عتبات الإيقاظ حسب SNR
+    // ══════════════════════════════════════════════════════════════════
+
+    private fun adaptiveWakeThreshold(baseThreshold: Double, signalEnergy: Double): Double {
+        val snrRatio = signalEnergy / (backgroundEnergyEma + 1e-15)
+        if (snrRatio < SNR_BOOST_MIN_RATIO) return baseThreshold
+        val reduction = (ln(snrRatio / SNR_BOOST_MIN_RATIO) * 0.01).coerceAtMost(SNR_MAX_THRESHOLD_REDUCTION)
+        return (baseThreshold - reduction).coerceAtLeast(baseThreshold * 0.75)
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  بناء مرجع Chirp
+    // ══════════════════════════════════════════════════════════════════
+
     private fun buildSyncReference(): DoubleArray {
-        val reference = DoubleArray(syncSamples)
-        val durationSeconds = syncSamples / sampleRate.toDouble()
-        val sweepRate = (AudioSignalProtocol.SYNC_END_HZ - AudioSignalProtocol.SYNC_START_HZ) / durationSeconds.coerceAtLeast(1e-6)
+        val reference   = DoubleArray(syncSamples)
+        val durationSec = syncSamples / sampleRate.toDouble()
+        val sweepRate   = (AudioSignalProtocol.SYNC_END_HZ - AudioSignalProtocol.SYNC_START_HZ) / durationSec.coerceAtLeast(1e-6)
         for (i in reference.indices) {
-            val t = i / sampleRate.toDouble()
-            val phase = 2.0 * PI * (AudioSignalProtocol.SYNC_START_HZ * t + 0.5 * sweepRate * t * t)
-            val envelope = 0.5 - 0.5 * cos((2.0 * PI * i) / (reference.size - 1).coerceAtLeast(1))
+            val t        = i / sampleRate.toDouble()
+            val phase    = 2.0 * PI * (AudioSignalProtocol.SYNC_START_HZ * t + 0.5 * sweepRate * t * t)
+            val envelope = 0.5 - 0.5 * cos(2.0 * PI * i / (reference.size - 1).coerceAtLeast(1))
             reference[i] = sin(phase) * envelope
         }
         return reference
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  إدارة المخزن المؤقت
+    // ══════════════════════════════════════════════════════════════════
+
     private fun trimBuffer() {
         if (state == State.WAIT_EOT && pendingText != null) return
         val retainSamples = maxOf(wakeSamples, syncSamples * 3, symbolSamples * 8, eotSamples * 2)
-        val dropSamples = (cursor - retainSamples).coerceAtLeast(0)
+        val dropSamples   = (cursor - retainSamples).coerceAtLeast(0)
         if (dropSamples <= 0) return
         sampleBuffer.discardPrefix(dropSamples)
         symbolScoreCache.clear()
-        cursor -= dropSamples
-        syncSearchLimit = (syncSearchLimit - dropSamples).coerceAtLeast(0)
-        footerSearchLimit = (footerSearchLimit - dropSamples).coerceAtLeast(0)
-        if (frameStartCursor >= 0) {
-            frameStartCursor -= dropSamples
-            if (frameStartCursor < 0) frameStartCursor = -1
-        }
-        if (lastSyncCursor >= 0) {
-            lastSyncCursor -= dropSamples
-            if (lastSyncCursor < 0) lastSyncCursor = -1
-        }
+        cursor            -= dropSamples
+        syncSearchLimit    = (syncSearchLimit    - dropSamples).coerceAtLeast(0)
+        footerSearchLimit  = (footerSearchLimit  - dropSamples).coerceAtLeast(0)
+        if (frameStartCursor >= 0) { frameStartCursor -= dropSamples; if (frameStartCursor < 0) frameStartCursor = -1 }
+        if (lastSyncCursor   >= 0) { lastSyncCursor   -= dropSamples; if (lastSyncCursor   < 0) lastSyncCursor   = -1 }
         if (pendingSyncCandidateCursor >= 0) {
             pendingSyncCandidateCursor -= dropSamples
             if (pendingSyncCandidateCursor < 0) clearPendingSyncCandidate()
         }
     }
 
+    // ══════════════════════════════════════════════════════════════════
+    //  إعادة الضبط
+    // ══════════════════════════════════════════════════════════════════
+
     private fun resetForNextSearch(nextCursor: Int) {
-        state = State.SEARCH_WAKE
-        cursor = nextCursor.coerceAtLeast(0)
-        syncSearchLimit = 0
-        footerSearchLimit = 0
-        expectedFrameBytes = -1
-        frameStartCursor = -1
+        state                  = State.SEARCH_WAKE
+        cursor                 = nextCursor.coerceAtLeast(0)
+        syncSearchLimit        = 0
+        footerSearchLimit      = 0
+        expectedFrameBytes     = -1
+        frameStartCursor       = -1
         frameRecoveryAttempted = false
-        pendingText = null
-        lastSyncCursor = -1
+        pendingText            = null
+        lastSyncCursor         = -1
         clearPendingSyncCandidate()
-        syncWaitExtensions = 0
-        autoPaddedEot = false
-        frameSize = 0
+        syncWaitExtensions     = 0
+        autoPaddedEot          = false
+        frameSize              = 0
         clearLastSymbolFailure()
     }
 
     private fun restartAfterFalseSync(reason: String? = null) {
-        val nextCursor = if (lastSyncCursor >= 0) (lastSyncCursor + syncSearchStepSamples).coerceAtLeast(0) else (cursor - symbolSamples).coerceAtLeast(0)
+        val nextCursor = if (lastSyncCursor >= 0)
+            (lastSyncCursor + syncSearchStepSamples).coerceAtLeast(0)
+        else
+            (cursor - symbolSamples).coerceAtLeast(0)
         if (!reason.isNullOrBlank()) emitDebug(reason)
         if (nextCursor <= syncSearchLimit) {
             emitDebug("Resyncing")
-            state = State.SEARCH_SYNC
-            cursor = nextCursor
-            expectedFrameBytes = -1
-            frameStartCursor = -1
+            state                  = State.SEARCH_SYNC
+            cursor                 = nextCursor
+            expectedFrameBytes     = -1
+            frameStartCursor       = -1
             frameRecoveryAttempted = false
-            pendingText = null
+            pendingText            = null
             clearPendingSyncCandidate()
-            syncWaitExtensions = 0
-            autoPaddedEot = false
-            frameSize = 0
+            syncWaitExtensions     = 0
+            autoPaddedEot          = false
+            frameSize              = 0
         } else {
             resetForNextSearch(nextCursor)
         }
     }
 
-    private fun buildAudioRecord(source: Int, bufferBytes: Int): AudioRecord {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    // ══════════════════════════════════════════════════════════════════
+    //  استرداد الإطار
+    // ══════════════════════════════════════════════════════════════════
+
+    private fun attemptFrameRecovery(reason: String): RecoveredFrame? {
+        if (frameRecoveryAttempted || frameStartCursor < 0 || expectedFrameBytes <= 0) return null
+        frameRecoveryAttempted = true
+        emitDebug("Frame recovery trying alternate alignment")
+        val originalScore           = adaptiveAcceptedSymbolScore
+        val originalRatio           = adaptiveAcceptedSymbolRatio
+        val originalLastFailure     = lastSymbolFailureMessage
+        val originalLoggedThreshold = lastLoggedAdaptiveSymbolThreshold
+        val originalLoggedRatio     = lastLoggedAdaptiveSymbolRatio
+        val maxOffset = (symbolSamples / 4).coerceAtLeast(jitterStepSamples)
+        var step = jitterStepSamples
+        while (step <= maxOffset) {
+            val negative = tryRecoverFrameAt(frameStartCursor - step)
+            if (negative != null) { emitDebug("Frame recovered offset=-$step"); return negative }
+            restoreAdaptiveState(originalScore, originalRatio, originalLastFailure, originalLoggedThreshold, originalLoggedRatio)
+            val positive = tryRecoverFrameAt(frameStartCursor + step)
+            if (positive != null) { emitDebug("Frame recovered offset=+$step"); return positive }
+            restoreAdaptiveState(originalScore, originalRatio, originalLastFailure, originalLoggedThreshold, originalLoggedRatio)
+            step += jitterStepSamples
+        }
+        emitDebug(reason)
+        emitDebug("Frame recovery failed")
+        return null
+    }
+
+    private fun tryRecoverFrameAt(candidateStartCursor: Int): RecoveredFrame? {
+        if (candidateStartCursor < 0 || candidateStartCursor + symbolSamples * 2 > sampleBuffer.size) return null
+        val recoveredBytes = ByteArray(expectedFrameBytes)
+        var localCursor = candidateStartCursor
+        var index = 0
+        while (index < expectedFrameBytes) {
+            val byteDetection = decodeByteAt(localCursor) ?: return null
+            recoveredBytes[index] = byteDetection.value.toByte()
+            localCursor = byteDetection.nextCursor
+            when (index + 1) {
+                1 -> if ((recoveredBytes[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) return null
+                2 -> if ((recoveredBytes[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) return null
+                3 -> if ((recoveredBytes[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) return null
+                AudioSignalProtocol.FRAME_HEADER_SIZE -> {
+                    val payloadLength = ((recoveredBytes[3].toInt() and 0xFF) shl 8) or (recoveredBytes[4].toInt() and 0xFF)
+                    val expectedSize  = AudioSignalProtocol.FRAME_HEADER_SIZE + payloadLength + AudioSignalProtocol.FRAME_CRC_SIZE
+                    if (payloadLength <= 0 || payloadLength > AudioSignalProtocol.MAX_PAYLOAD_BYTES || expectedSize != expectedFrameBytes) return null
+                }
+            }
+            index++
+        }
+        val payload = AudioSignalProtocol.validateFrame(recoveredBytes, expectedFrameBytes) ?: return null
+        System.arraycopy(recoveredBytes, 0, frameBytes, 0, expectedFrameBytes)
+        frameSize        = expectedFrameBytes
+        frameStartCursor = candidateStartCursor
+        return RecoveredFrame(payload, localCursor, candidateStartCursor)
+    }
+
+    private fun restoreAdaptiveState(score: Double, ratio: Double, failureMessage: String?, loggedThreshold: Double, loggedRatio: Double) {
+        adaptiveAcceptedSymbolScore       = score
+        adaptiveAcceptedSymbolRatio       = ratio
+        lastSymbolFailureMessage          = failureMessage
+        lastLoggedAdaptiveSymbolThreshold = loggedThreshold
+        lastLoggedAdaptiveSymbolRatio     = loggedRatio
+    }
+
+    private fun finishDecodedFrame(payload: ByteArray, nextCursor: Int) {
+        emitDebug("Frame decoded (${payload.size} bytes)")
+        pendingText       = payload.toString(Charsets.UTF_8)
+        cursor            = (nextCursor - eotSearchBacktrackSamples).coerceAtLeast(0)
+        footerSearchLimit = cursor + eotSearchBacktrackSamples + footerSearchPaddingSamples
+        autoPaddedEot     = false
+        state             = State.WAIT_EOT
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  أدوات مساعدة
+    // ══════════════════════════════════════════════════════════════════
+
+    private fun buildAudioRecord(source: Int, bufferBytes: Int): AudioRecord =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             AudioRecord.Builder()
                 .setAudioSource(source)
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                .setBufferSizeInBytes(bufferBytes).build()
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .build()
         } else {
+            @Suppress("DEPRECATION")
             AudioRecord(source, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
         }
-    }
 
     private fun emitDebug(message: String) { onDebugEvent?.invoke(message) }
 
@@ -884,20 +1138,15 @@ class AudioSignalDecoder(
 
     private fun continuePendingSyncCandidate(candidateCursor: Int, correlation: Double): Boolean {
         val isSameCandidate = pendingSyncCandidateCursor >= 0 && abs(candidateCursor - pendingSyncCandidateCursor) <= syncSearchStepSamples * 2
-        val isImproved = correlation > pendingSyncCandidateBestCorrelation + 0.01
-
+        val isImproved      = correlation > pendingSyncCandidateBestCorrelation + 0.01
         if (!isSameCandidate || isImproved) {
-            pendingSyncCandidateCursor = candidateCursor
-            pendingSyncCandidateBestCorrelation = correlation
+            pendingSyncCandidateCursor           = candidateCursor
+            pendingSyncCandidateBestCorrelation  = correlation
             pendingSyncCandidateStartSampleCount = totalSamplesFed
             return true
         }
-
         val waitedSamples = totalSamplesFed - pendingSyncCandidateStartSampleCount
-        if (waitedSamples >= syncCandidateWaitBudgetSamples.toLong()) {
-            clearPendingSyncCandidate()
-            return false
-        }
+        if (waitedSamples >= syncCandidateWaitBudgetSamples.toLong()) { clearPendingSyncCandidate(); return false }
         return true
     }
 
@@ -924,12 +1173,39 @@ class AudioSignalDecoder(
         return maxOf(currentBest ?: energy, energy)
     }
 
+    private fun appendPaddingSilence(sampleCount: Int) {
+        val boundedCount = sampleCount.coerceAtLeast(0)
+        sampleBuffer.appendSilenceChunk(boundedCount, bandPassFilter)
+        totalSamplesFed += boundedCount.toLong()
+    }
+
+    private fun compressForCorrelation(sample: Double): Double = sample / (0.12 + abs(sample))
+    private fun clearPendingSyncCandidate() {
+        pendingSyncCandidateCursor           = -1
+        pendingSyncCandidateBestCorrelation  = Double.NEGATIVE_INFINITY
+        pendingSyncCandidateStartSampleCount = 0L
+    }
+
+    private fun noteLastSymbolFailure(message: String) { lastSymbolFailureMessage = message }
+    private fun clearLastSymbolFailure()               { lastSymbolFailureMessage = null }
+    private fun prefixLastSymbolFailure(prefix: String) {
+        val suffix = lastSymbolFailureMessage ?: return
+        lastSymbolFailureMessage = "$prefix: $suffix"
+    }
+    private fun formatLastSymbolFailureSuffix(): String {
+        val failure = lastSymbolFailureMessage ?: return ""
+        return " ($failure)"
+    }
+
     private fun formatCorrelation(value: Double): String = if (!value.isFinite()) "n/a" else String.format(Locale.US, "%.4f", value)
-    private fun formatRatio(value: Double): String = if (!value.isFinite()) "n/a" else String.format(Locale.US, "%.3f", value)
-    private fun formatEnergy(value: Double): String = if (!value.isFinite()) "n/a" else String.format(Locale.US, "%.3e", value)
+    private fun formatRatio(value: Double): String       = if (!value.isFinite()) "n/a" else String.format(Locale.US, "%.3f", value)
+    private fun formatEnergy(value: Double): String      = if (!value.isFinite()) "n/a" else String.format(Locale.US, "%.3e", value)
+    private fun formatHexByte(value: Int): String        = String.format(Locale.US, "0x%02X", value and 0xFF)
+    private fun formatHexWord(value: Int): String        = String.format(Locale.US, "0x%04X", value and 0xFFFF)
 
     private fun diagnoseFrameValidation(frameSize: Int): String {
-        if (frameSize < AudioSignalProtocol.FRAME_HEADER_SIZE + AudioSignalProtocol.FRAME_CRC_SIZE) return "Frame validation failed: too short ($frameSize bytes)"
+        if (frameSize < AudioSignalProtocol.FRAME_HEADER_SIZE + AudioSignalProtocol.FRAME_CRC_SIZE)
+            return "Frame validation failed: too short ($frameSize bytes)"
         val magic0 = frameBytes[0].toInt() and 0xFF
         if (magic0 != AudioSignalProtocol.FRAME_MAGIC_0) return "Frame validation failed: magic[0]=${formatHexByte(magic0)}"
         val magic1 = frameBytes[1].toInt() and 0xFF
@@ -941,136 +1217,36 @@ class AudioSignalDecoder(
         val expectedSize = AudioSignalProtocol.FRAME_HEADER_SIZE + payloadLength + AudioSignalProtocol.FRAME_CRC_SIZE
         if (frameSize != expectedSize) return "Frame validation failed: size=$frameSize expected=$expectedSize"
         val expectedCrc = ((frameBytes[expectedSize - 2].toInt() and 0xFF) shl 8) or (frameBytes[expectedSize - 1].toInt() and 0xFF)
-        val actualCrc = AudioSignalProtocol.crc16(frameBytes, 0, expectedSize - AudioSignalProtocol.FRAME_CRC_SIZE)
+        val actualCrc   = AudioSignalProtocol.crc16(frameBytes, 0, expectedSize - AudioSignalProtocol.FRAME_CRC_SIZE)
         if (expectedCrc != actualCrc) return "Frame CRC mismatch: expected=${formatHexWord(expectedCrc)} actual=${formatHexWord(actualCrc)}"
         return "Frame validation failed: unknown"
-    }
-
-    private fun attemptFrameRecovery(reason: String): RecoveredFrame? {
-        if (frameRecoveryAttempted || frameStartCursor < 0 || expectedFrameBytes <= 0) return null
-        frameRecoveryAttempted = true
-        emitDebug("Frame recovery trying alternate alignment")
-
-        val originalScore = adaptiveAcceptedSymbolScore
-        val originalRatio = adaptiveAcceptedSymbolRatio
-        val originalLastFailure = lastSymbolFailureMessage
-        val originalLoggedThreshold = lastLoggedAdaptiveSymbolThreshold
-        val originalLoggedRatio = lastLoggedAdaptiveSymbolRatio
-        val maxOffset = (symbolSamples / 4).coerceAtLeast(jitterStepSamples)
-        var step = jitterStepSamples
-        while (step <= maxOffset) {
-            val negative = tryRecoverFrameAt(frameStartCursor - step)
-            if (negative != null) {
-                emitDebug("Frame recovered offset=-$step")
-                return negative
-            }
-            restoreAdaptiveState(originalScore, originalRatio, originalLastFailure, originalLoggedThreshold, originalLoggedRatio)
-
-            val positive = tryRecoverFrameAt(frameStartCursor + step)
-            if (positive != null) {
-                emitDebug("Frame recovered offset=+$step")
-                return positive
-            }
-            restoreAdaptiveState(originalScore, originalRatio, originalLastFailure, originalLoggedThreshold, originalLoggedRatio)
-            step += jitterStepSamples
-        }
-        emitDebug(reason)
-        emitDebug("Frame recovery failed")
-        return null
-    }
-
-    private fun tryRecoverFrameAt(candidateStartCursor: Int): RecoveredFrame? {
-        if (candidateStartCursor < 0 || candidateStartCursor + symbolSamples * 2 > sampleBuffer.size) return null
-        val recoveredBytes = ByteArray(expectedFrameBytes)
-        var localCursor = candidateStartCursor
-        var index = 0
-        while (index < expectedFrameBytes) {
-            val byteDetection = decodeByteAt(localCursor) ?: return null
-            recoveredBytes[index] = byteDetection.value.toByte()
-            localCursor = byteDetection.nextCursor
-            when (index + 1) {
-                1 -> if ((recoveredBytes[0].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_0) return null
-                2 -> if ((recoveredBytes[1].toInt() and 0xFF) != AudioSignalProtocol.FRAME_MAGIC_1) return null
-                3 -> if ((recoveredBytes[2].toInt() and 0xFF) != AudioSignalProtocol.FRAME_VERSION) return null
-                AudioSignalProtocol.FRAME_HEADER_SIZE -> {
-                    val payloadLength = ((recoveredBytes[3].toInt() and 0xFF) shl 8) or (recoveredBytes[4].toInt() and 0xFF)
-                    val expectedSize = AudioSignalProtocol.FRAME_HEADER_SIZE + payloadLength + AudioSignalProtocol.FRAME_CRC_SIZE
-                    if (payloadLength <= 0 || payloadLength > AudioSignalProtocol.MAX_PAYLOAD_BYTES || expectedSize != expectedFrameBytes) return null
-                }
-            }
-            index++
-        }
-        val payload = AudioSignalProtocol.validateFrame(recoveredBytes, expectedFrameBytes) ?: return null
-        System.arraycopy(recoveredBytes, 0, frameBytes, 0, expectedFrameBytes)
-        frameSize = expectedFrameBytes
-        frameStartCursor = candidateStartCursor
-        return RecoveredFrame(payload, localCursor, candidateStartCursor)
-    }
-
-    private fun restoreAdaptiveState(score: Double, ratio: Double, failureMessage: String?, loggedThreshold: Double, loggedRatio: Double) {
-        adaptiveAcceptedSymbolScore = score; adaptiveAcceptedSymbolRatio = ratio
-        lastSymbolFailureMessage = failureMessage
-        lastLoggedAdaptiveSymbolThreshold = loggedThreshold; lastLoggedAdaptiveSymbolRatio = loggedRatio
-    }
-
-    private fun finishDecodedFrame(payload: ByteArray, nextCursor: Int) {
-        emitDebug("Frame decoded (${payload.size} bytes)")
-        pendingText = payload.toString(Charsets.UTF_8)
-        cursor = (nextCursor - eotSearchBacktrackSamples).coerceAtLeast(0)
-        footerSearchLimit = cursor + eotSearchBacktrackSamples + footerSearchPaddingSamples
-        autoPaddedEot = false
-        state = State.WAIT_EOT
-    }
-
-    private fun noteLastSymbolFailure(message: String) { lastSymbolFailureMessage = message }
-    private fun clearLastSymbolFailure() { lastSymbolFailureMessage = null }
-    private fun prefixLastSymbolFailure(prefix: String) {
-        val suffix = lastSymbolFailureMessage ?: return
-        lastSymbolFailureMessage = "$prefix: $suffix"
-    }
-
-    private fun formatLastSymbolFailureSuffix(): String {
-        val failure = lastSymbolFailureMessage ?: return ""
-        return " ($failure)"
-    }
-
-    private fun formatHexByte(value: Int): String = String.format(Locale.US, "0x%02X", value and 0xFF)
-    private fun formatHexWord(value: Int): String = String.format(Locale.US, "0x%04X", value and 0xFFFF)
-
-    private fun appendPaddingSilence(sampleCount: Int) {
-        val boundedCount = sampleCount.coerceAtLeast(0)
-        // إضافة الصمت كحزمة فارغة
-        sampleBuffer.appendSilenceChunk(boundedCount, bandPassFilter)
-        totalSamplesFed += boundedCount.toLong()
-    }
-
-    private fun compressForCorrelation(sample: Double): Double = sample / (0.12 + abs(sample))
-
-    private fun clearPendingSyncCandidate() {
-        pendingSyncCandidateCursor = -1
-        pendingSyncCandidateBestCorrelation = Double.NEGATIVE_INFINITY
-        pendingSyncCandidateStartSampleCount = 0L
     }
 
     private fun resampleLinear(samples: ShortArray, srcRate: Int, dstRate: Int): ShortArray {
         if (srcRate <= 0 || srcRate == dstRate) return samples
         val outCount = ((samples.size.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
-        val out = ShortArray(outCount)
-        val scale = srcRate.toDouble() / dstRate.toDouble()
+        val out      = ShortArray(outCount)
+        val scale    = srcRate.toDouble() / dstRate.toDouble()
         for (i in 0 until outCount) {
-            val srcPos = i * scale
-            val index = srcPos.toInt().coerceAtMost(samples.lastIndex)
+            val srcPos   = i * scale
+            val index    = srcPos.toInt().coerceAtMost(samples.lastIndex)
             val fraction = srcPos - index
-            val s0 = samples[index].toInt()
-            val s1 = samples.getOrElse(index + 1) { samples[index] }.toInt()
+            val s0       = samples[index].toInt()
+            val s1       = samples.getOrElse(index + 1) { samples[index] }.toInt()
             out[i] = (s0 * (1.0 - fraction) + s1 * fraction).toInt().toShort()
         }
         return out
     }
 }
 
+// ════════════════════════════════════════════════════════════════════════
+//  SlidingFloatBuffer
+//  [PERF-4] discardPrefix محسّنة (نسخ + طرح baseline في حلقة واحدة)
+//  [NOISE-1] Median pre-smoothing (نافذة 3 عينات)
+// ════════════════════════════════════════════════════════════════════════
+
 private class SlidingFloatBuffer(initialCapacity: Int = 16_384) {
-    // جعل المصفوفة عامة لتسريع الوصول في الحلقات الثقيلة (Direct Array Access)
+
     var data = FloatArray(initialCapacity)
     private var energyPrefix = DoubleArray(initialCapacity + 1)
     var size: Int = 0
@@ -1078,50 +1254,52 @@ private class SlidingFloatBuffer(initialCapacity: Int = 16_384) {
 
     operator fun get(index: Int): Float = data[index]
 
-    // دالة جديدة لمعالجة وإضافة حزمة كاملة بدلاً من عينة عينة
-    fun appendChunk(samples: ShortArray, count: Int, filter: BandPassFilter) {
+    /**
+     * [NOISE-1] تمرير كل عينة عبر وسيط 3 عينات قبل الفلتر.
+     * يُلغي النبضات العشوائية (clicks/pops) دون التأثير على الترددات.
+     */
+    fun appendChunk(samples: ShortArray, count: Int, filter: BandPassFilter, medianBuf: FloatArray) {
         ensureCapacity(size + count)
         for (i in 0 until count) {
-            val normalised = samples[i] / Short.MAX_VALUE.toFloat()
-            val filtered = filter.process(normalised)
-            data[size] = filtered
-            val sample = filtered.toDouble()
-            energyPrefix[size + 1] = energyPrefix[size] + (sample * sample)
+            val raw = samples[i] / Short.MAX_VALUE.toFloat()
+            medianBuf[0] = medianBuf[1]; medianBuf[1] = medianBuf[2]; medianBuf[2] = raw
+            val smoothed = median3(medianBuf[0], medianBuf[1], medianBuf[2])
+            val filtered = filter.process(smoothed)
+            data[size]             = filtered
+            val s                  = filtered.toDouble()
+            energyPrefix[size + 1] = energyPrefix[size] + s * s
             size++
         }
     }
 
     fun appendSilenceChunk(count: Int, filter: BandPassFilter) {
         ensureCapacity(size + count)
-        for (i in 0 until count) {
-            val filtered = filter.process(0f)
-            data[size] = filtered
-            val sample = filtered.toDouble()
-            energyPrefix[size + 1] = energyPrefix[size] + (sample * sample)
+        repeat(count) {
+            val filtered           = filter.process(0f)
+            data[size]             = filtered
+            val s                  = filtered.toDouble()
+            energyPrefix[size + 1] = energyPrefix[size] + s * s
             size++
         }
     }
 
     fun windowEnergy(start: Int, length: Int): Double {
         if (length <= 0 || size <= 0) return 0.0
-        val boundedStart = start.coerceAtLeast(0).coerceAtMost(size)
-        val boundedEnd = (boundedStart + length).coerceAtMost(size)
-        return energyPrefix[boundedEnd] - energyPrefix[boundedStart]
+        val s = start.coerceAtLeast(0).coerceAtMost(size)
+        val e = (s + length).coerceAtMost(size)
+        return energyPrefix[e] - energyPrefix[s]
     }
 
+    /**
+     * [PERF-4] نسخ + طرح baseline في حلقة واحدة بدلاً من arraycopy + حلقة منفصلة.
+     */
     fun discardPrefix(count: Int) {
         if (count <= 0) return
-        if (count >= size) {
-            clear()
-            return
-        }
+        if (count >= size) { clear(); return }
         val remaining = size - count
-        val baseline = energyPrefix[count]
+        val baseline  = energyPrefix[count]
         System.arraycopy(data, count, data, 0, remaining)
-        System.arraycopy(energyPrefix, count, energyPrefix, 0, remaining + 1)
-        for (index in 0..remaining) {
-            energyPrefix[index] -= baseline
-        }
+        for (i in 0..remaining) energyPrefix[i] = energyPrefix[i + count] - baseline
         size = remaining
     }
 
@@ -1133,28 +1311,40 @@ private class SlidingFloatBuffer(initialCapacity: Int = 16_384) {
     private fun ensureCapacity(target: Int) {
         if (target <= data.size) return
         var nextSize = data.size
-        while (nextSize < target) nextSize *= 2
-        data = data.copyOf(nextSize)
+        while (nextSize < target) nextSize = nextSize shl 1
+        data         = data.copyOf(nextSize)
         energyPrefix = energyPrefix.copyOf(nextSize + 1)
     }
+
+    /** وسيط 3 قيم بدون فرز (4 مقارنات كحد أقصى) */
+    private fun median3(a: Float, b: Float, c: Float): Float =
+        if (a <= b) {
+            if (b <= c) b else if (a <= c) c else a
+        } else {
+            if (a <= c) a else if (b <= c) c else b
+        }
 }
+
+// ════════════════════════════════════════════════════════════════════════
+//  BandPassFilter و BiquadFilter — بدون تغيير وظيفي
+// ════════════════════════════════════════════════════════════════════════
 
 private class BandPassFilter(sampleRate: Int) {
     private val highPass1 = BiquadFilter.highPass(sampleRate, AudioSignalProtocol.BANDPASS_LOW_HZ)
     private val highPass2 = BiquadFilter.highPass(sampleRate, AudioSignalProtocol.BANDPASS_LOW_HZ)
-    private val lowPass1 = BiquadFilter.lowPass(sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
-    private val lowPass2 = BiquadFilter.lowPass(sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
+    private val lowPass1  = BiquadFilter.lowPass (sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
+    private val lowPass2  = BiquadFilter.lowPass (sampleRate, AudioSignalProtocol.BANDPASS_HIGH_HZ)
 
     fun process(input: Float): Float {
-        var value = highPass1.process(input)
-        value = highPass2.process(value)
-        value = lowPass1.process(value)
-        return lowPass2.process(value)
+        var v = highPass1.process(input)
+        v     = highPass2.process(v)
+        v     = lowPass1.process(v)
+        return  lowPass2.process(v)
     }
 
     fun reset() {
         highPass1.reset(); highPass2.reset()
-        lowPass1.reset(); lowPass2.reset()
+        lowPass1.reset();  lowPass2.reset()
     }
 }
 
@@ -1173,20 +1363,16 @@ private class BiquadFilter(
         return y0.toFloat()
     }
 
-    fun reset() {
-        x1 = 0.0; x2 = 0.0
-        y1 = 0.0; y2 = 0.0
-    }
+    fun reset() { x1 = 0.0; x2 = 0.0; y1 = 0.0; y2 = 0.0 }
 
     companion object {
         private const val BUTTERWORTH_Q = 0.7071067811865476
 
         fun lowPass(sampleRate: Int, cutoffHz: Double): BiquadFilter {
-            val omega = 2.0 * PI * cutoffHz / sampleRate.toDouble()
-            val sinOmega = sin(omega)
-            val cosOmega = cos(omega)
-            val alpha = sinOmega / (2.0 * BUTTERWORTH_Q)
-            val a0 = 1.0 + alpha
+            val omega    = 2.0 * PI * cutoffHz / sampleRate.toDouble()
+            val sinOmega = sin(omega); val cosOmega = cos(omega)
+            val alpha    = sinOmega / (2.0 * BUTTERWORTH_Q)
+            val a0       = 1.0 + alpha
             return BiquadFilter(
                 (1.0 - cosOmega) / 2.0 / a0, (1.0 - cosOmega) / a0, (1.0 - cosOmega) / 2.0 / a0,
                 -2.0 * cosOmega / a0, (1.0 - alpha) / a0
@@ -1194,11 +1380,10 @@ private class BiquadFilter(
         }
 
         fun highPass(sampleRate: Int, cutoffHz: Double): BiquadFilter {
-            val omega = 2.0 * PI * cutoffHz / sampleRate.toDouble()
-            val sinOmega = sin(omega)
-            val cosOmega = cos(omega)
-            val alpha = sinOmega / (2.0 * BUTTERWORTH_Q)
-            val a0 = 1.0 + alpha
+            val omega    = 2.0 * PI * cutoffHz / sampleRate.toDouble()
+            val sinOmega = sin(omega); val cosOmega = cos(omega)
+            val alpha    = sinOmega / (2.0 * BUTTERWORTH_Q)
+            val a0       = 1.0 + alpha
             return BiquadFilter(
                 (1.0 + cosOmega) / 2.0 / a0, -(1.0 + cosOmega) / a0, (1.0 + cosOmega) / 2.0 / a0,
                 -2.0 * cosOmega / a0, (1.0 - alpha) / a0
